@@ -1,6 +1,7 @@
 package config
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
@@ -147,13 +148,13 @@ func TestDurations(t *testing.T) {
 }
 
 func TestRelativePaths(t *testing.T) {
-	p := writeConfig(t, `{"cloaking_file": "cloak.txt", "forwarding_file": "/etc/abs.txt", "cloudflare": {"state_file": "sub/state"}}`)
-	// Load through a relative path too: Dir must still be absolute.
-	wd, _ := os.Getwd()
-	rel, err := filepath.Rel(wd, p)
-	if err != nil {
-		t.Fatal(err)
-	}
+	// An absolute path in this OS's syntax (on Windows "/etc/x" is not absolute).
+	abs := filepath.Join(t.TempDir(), "abs.txt")
+	p := writeConfig(t, fmt.Sprintf(`{"cloaking_file": "cloak.txt", "forwarding_file": %q, "cloudflare": {"state_file": "sub/state"}}`, abs))
+	// Load through a relative path too: Dir must still be absolute. Chdir next
+	// to the file, since filepath.Rel cannot cross drives on Windows.
+	t.Chdir(filepath.Dir(p))
+	rel := filepath.Base(p)
 	for _, path := range []string{p, rel} {
 		cfg, err := Load(path)
 		if err != nil {
@@ -166,7 +167,7 @@ func TestRelativePaths(t *testing.T) {
 		if got := cfg.Path(cfg.CloakingFile); got != filepath.Join(dir, "cloak.txt") {
 			t.Errorf("cloaking path = %q", got)
 		}
-		if got := cfg.Path(cfg.ForwardingFile); got != "/etc/abs.txt" {
+		if got := cfg.Path(cfg.ForwardingFile); got != abs {
 			t.Errorf("absolute path changed to %q", got)
 		}
 		if got := cfg.Path(cfg.Cloudflare.StateFile); got != filepath.Join(dir, "sub", "state") {
