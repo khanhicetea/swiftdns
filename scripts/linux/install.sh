@@ -27,8 +27,11 @@ case "$(uname -m)" in
   *) echo "unsupported arch $(uname -m)"; exit 1 ;;
 esac
 SRC=""
+# Newest runnable candidate wins, so a fresh `make build` beats an old `make dist`.
 for f in "bin/swiftdns-linux-$ARCH" bin/swiftdns; do
-  if [[ -x "$f" ]] && "$f" -version >/dev/null 2>&1; then SRC="$f"; break; fi
+  if [[ -x "$f" ]] && "$f" -version >/dev/null 2>&1; then
+    [[ -z "$SRC" || "$f" -nt "$SRC" ]] && SRC="$f"
+  fi
 done
 [[ -n "$SRC" ]] || { echo "no runnable Linux binary in bin/ - run: make dist"; exit 1; }
 command -v systemctl >/dev/null || { echo "systemd is required"; exit 1; }
@@ -41,7 +44,7 @@ if ss -Hlnu 2>/dev/null | awk '{print $4}' | grep -Eq '^(127\.0\.0\.1|0\.0\.0\.0
   fi
 fi
 
-echo "==> Installing $BIN from $SRC"
+echo "==> Installing $BIN from $SRC ($("$SRC" -version))"
 install -m 755 "$SRC" "$BIN"
 
 echo "==> Config in $ETC (existing files are kept)"

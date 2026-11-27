@@ -13,12 +13,15 @@ OWNER="${SUDO_USER:-root}"
 
 ARCH=$(uname -m); [[ $ARCH == x86_64 ]] && ARCH=amd64
 SRC=""
+# Newest runnable candidate wins, so a fresh `make build` beats an old `make dist`.
 for f in "bin/swiftdns-darwin-$ARCH" bin/swiftdns; do
-  if [[ -x "$f" ]] && "$f" -version >/dev/null 2>&1; then SRC="$f"; break; fi
+  if [[ -x "$f" ]] && "$f" -version >/dev/null 2>&1; then
+    [[ -z "$SRC" || "$f" -nt "$SRC" ]] && SRC="$f"
+  fi
 done
 [[ -n "$SRC" ]] || { echo "no runnable macOS binary in bin/ - run: make build"; exit 1; }
 
-echo "==> Installing $BIN"
+echo "==> Installing $BIN from $SRC ($("$SRC" -version))"
 install -d -m 755 /usr/local/bin
 install -m 755 -o root -g wheel "$SRC" "$BIN"
 
