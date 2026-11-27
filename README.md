@@ -25,25 +25,39 @@ make test                                  # go test -race ./...
 
 ## Install as the system resolver
 
-```bash
-make build && sudo ./scripts/install.sh    # stops dnscrypt-proxy, starts swiftdns on 127.0.0.1:53
-sudo ./scripts/uninstall.sh                # back to dnscrypt-proxy
-```
+`make dist` cross-compiles every platform into `bin/swiftdns-<os>-<arch>[.exe]`.
 
-- Config: `/opt/homebrew/etc/swiftdns/swiftdns.json` (see `etc/swiftdns.json`). Rule files live next to it and reload automatically.
-- Log: `/var/log/swiftdns.log`
+| | macOS | Linux (systemd) | Windows 10/11 |
+|---|---|---|---|
+| Install | `make build && sudo ./scripts/macos/install.sh` | `make dist && sudo ./scripts/linux/install.sh` | elevated PowerShell: `.\scripts\windows\install.ps1` |
+| Uninstall | `sudo ./scripts/macos/uninstall.sh` | `sudo ./scripts/linux/uninstall.sh` | `.\scripts\windows\uninstall.ps1` |
+| Runs as | LaunchDaemon `local.swiftdns` | systemd `swiftdns.service` (dynamic user + `CAP_NET_BIND_SERVICE`) | Windows service `swiftdns` (auto-restart on failure) |
+| Config | `/opt/homebrew/etc/swiftdns/` | `/etc/swiftdns/` | `%ProgramData%\swiftdns\` |
+| Logs | `/var/log/swiftdns.log` | `journalctl -u swiftdns` | `%ProgramData%\swiftdns\swiftdns.log` |
+| System DNS | replaces dnscrypt-proxy on 127.0.0.1 | systemd-resolved → 127.0.0.1 (`DNSSEC=no`, NetworkManager global DNS), or `/etc/resolv.conf` | every active non-VPN adapter → `127.0.0.1`, `::1` |
+
+Rule files live next to the config and reload automatically on every platform.
+Uninstall restores the previous DNS settings first, then removes the service.
+
+On macOS and Linux, signals control the running daemon (Windows has none; stats are logged hourly everywhere):
 
 | Signal | Effect |
 |---|---|
-| `sudo killall -USR1 swiftdns` | re-probe Cloudflare edge IPs now |
-| `sudo killall -USR2 swiftdns` | log stats (queries, cache hits, per-upstream latency) |
-| `sudo killall -HUP swiftdns` | reload rule files |
+| `USR1` | re-probe Cloudflare edge IPs now |
+| `USR2` | log stats (queries, cache hits, per-upstream latency) |
+| `HUP` | reload rule files |
+
+macOS: `sudo killall -USR2 swiftdns` · Linux: `sudo systemctl kill -s USR2 swiftdns`, `sudo systemctl reload swiftdns`
+
+Why `DNSSEC=no` on Linux: swiftdns rewrites Cloudflare answers and strips their
+signatures, so a validating stub would reject them. The DoH upstreams (Quad9,
+Cloudflare) still validate DNSSEC.
 
 ## Layout
 
 | Path | What |
 |---|---|
-| `cmd/swiftdns` | main: config, wiring, signals |
+| `cmd/swiftdns` | main: config, wiring, signals; `platform_*.go` for OS specifics and the Windows service |
 | `internal/server` | request pipeline, singleflight |
 | `internal/upstream` | DoH client (RFC 8484, HTTP/2), plain DNS, latency-aware pool |
 | `internal/cache` | TTL + LRU cache |

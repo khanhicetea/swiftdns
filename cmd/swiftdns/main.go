@@ -6,11 +6,13 @@ import (
 	"context"
 	"flag"
 	"fmt"
+	"io"
 	"log/slog"
 	"net"
 	"net/netip"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"sync"
 	"syscall"
 	"time"
@@ -27,7 +29,8 @@ import (
 var version = "dev"
 
 func main() {
-	cfgPath := flag.String("config", "/opt/homebrew/etc/swiftdns/swiftdns.json", "config file")
+	cfgPath := flag.String("config", defaultConfigPath(), "config file")
+	logPath := flag.String("log", "", "append logs to this file instead of stderr")
 	check := flag.Bool("check", false, "validate the config and rule files, then exit")
 	probeOnly := flag.Bool("probe-only", false, "run one Cloudflare edge-IP probe, print the ranking and exit")
 	showVersion := flag.Bool("version", false, "print version and exit")
@@ -37,16 +40,52 @@ func main() {
 		fmt.Println("swiftdns", version)
 		return
 	}
-	log := slog.New(slog.NewTextHandler(os.Stderr, nil))
-	slog.SetDefault(log)
-
-	if err := run(*cfgPath, *check, *probeOnly, log); err != nil {
-		log.Error("fatal", "err", err)
+	o := opts{cfgPath: *cfgPath, check: *check, probeOnly: *probeOnly, logPath: *logPath}
+	if err := start(o); err != nil {
+		slog.Error("fatal", "err", err)
 		os.Exit(1)
 	}
 }
 
-func run(cfgPath string, check, probeOnly bool, log *slog.Logger) error {
+type opts struct {
+	cfgPath, logPath string
+	check, probeOnly bool
+}
+
+// setupLog sends logs to stderr, or to logPath when set (needed for the
+// Windows service, which has no console).
+func setupLog(logPath string) (*slog.Logger, func(), error) {
+	out, closeFn := io.Writer(os.Stderr), func() {}
+	if logPath != "" {
+		if err := os.MkdirAll(filepath.Dir(logPath), 0o755); err != nil {
+			return nil, nil, err
+		}
+		f, err := os.OpenFile(logPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
+		if err != nil {
+			return nil, nil, err
+		}
+		out, closeFn = f, func() { _ = f.Close() }
+	}
+	log := slog.New(slog.NewTextHandler(out, nil))
+	slog.SetDefault(log)
+	return log, closeFn, nil
+}
+
+// runConsole runs until SIGINT/SIGTERM (Ctrl+C on Windows).
+func runConsole(o opts) error {
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	return run(ctx, o)
+}
+
+func run(ctx context.Context, o opts) error {
+	log, closeLog, err := setupLog(o.logPath)
+	if err != nil {
+		return err
+	}
+	defer closeLog()
+	cfgPath, check, probeOnly := o.cfgPath, o.check, o.probeOnly
+
 	cfg, err := config.Load(cfgPath)
 	if err != nil {
 		return err
@@ -67,12 +106,13 @@ func run(cfgPath string, check, probeOnly bool, log *slog.Logger) error {
 		})
 	}
 
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	defer stop()
 	// Register early: until Notify is called, SIGHUP/SIGUSR1/SIGUSR2 kill the process.
+	// (Windows has no such signals; there, rules hot-reload and stats are logged hourly.)
 	sigs := make(chan os.Signal, 4)
-	signal.Notify(sigs, syscall.SIGHUP, syscall.SIGUSR1, syscall.SIGUSR2)
-	defer signal.Stop(sigs)
+	if cs := controlSignals(); len(cs) > 0 {
+		signal.Notify(sigs, cs...)
+		defer signal.Stop(sigs)
+	}
 
 	if probeOnly {
 		if rw == nil {
@@ -186,8 +226,24 @@ func run(cfgPath string, check, probeOnly bool, log *slog.Logger) error {
 		go rw.Run(ctx, kick)
 	}
 
+	logStats := func() {
+		st := srv.Stats()
+		log.Info("stats", "queries", st.Queries, "cache_hits", st.CacheHits, "upstream", st.Upstream,
+			"errors", st.Errors, "cf_rewritten", st.Rewritten, "local", st.Local)
+		if rw != nil {
+			log.Info("cloudflare", "best", rw.Best())
+		}
+		for _, u := range pool.Stats() {
+			log.Info("upstream", "name", u.Name, "ewma", u.EWMA.Round(time.Millisecond), "queries", u.Queries, "errors", u.Errors)
+		}
+	}
+	hourly := time.NewTicker(time.Hour)
+	defer hourly.Stop()
+
 	for {
 		select {
+		case <-hourly.C:
+			logStats()
 		case <-ctx.Done():
 			for _, s := range servers {
 				_ = s.Shutdown()
@@ -197,24 +253,16 @@ func run(cfgPath string, check, probeOnly bool, log *slog.Logger) error {
 		case err := <-errs:
 			return err
 		case sig := <-sigs:
-			switch sig {
-			case syscall.SIGHUP:
+			switch controlAction(sig) {
+			case actReload:
 				reload()
-			case syscall.SIGUSR1:
+			case actProbe:
 				select {
 				case kick <- struct{}{}:
 				default:
 				}
-			case syscall.SIGUSR2:
-				st := srv.Stats()
-				log.Info("stats", "queries", st.Queries, "cache_hits", st.CacheHits, "upstream", st.Upstream,
-					"errors", st.Errors, "cf_rewritten", st.Rewritten, "local", st.Local)
-				if rw != nil {
-					log.Info("cloudflare", "best", rw.Best())
-				}
-				for _, u := range pool.Stats() {
-					log.Info("upstream", "name", u.Name, "ewma", u.EWMA.Round(time.Millisecond), "queries", u.Queries, "errors", u.Errors)
-				}
+			case actStats:
+				logStats()
 			}
 		}
 	}

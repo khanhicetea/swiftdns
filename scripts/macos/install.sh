@@ -3,7 +3,7 @@
 # Usage: make build && sudo ./scripts/install.sh
 set -euo pipefail
 [[ $EUID -eq 0 ]] || { echo "run with sudo"; exit 1; }
-cd "$(dirname "$0")/.."
+cd "$(dirname "$0")/../.."
 
 BIN=/usr/local/bin/swiftdns
 ETC=/opt/homebrew/etc/swiftdns
@@ -58,7 +58,7 @@ dscacheutil -flushcache; killall -HUP mDNSResponder || true
 
 if [[ -z "$ok" ]]; then
   echo "!! swiftdns is not answering. Last log lines:"; tail -20 "$LOG"
-  echo "!! Roll back with: sudo ./scripts/uninstall.sh"; exit 1
+  echo "!! Roll back with: sudo ./scripts/macos/uninstall.sh"; exit 1
 fi
 echo "example.com -> $(dig @127.0.0.1 +short example.com A | tr '\n' ' ')"
 echo "google.com  -> $(dig @127.0.0.1 +short google.com A | head -2 | tr '\n' ' ')"
