@@ -1,0 +1,8 @@
+# pattern                target (IPv4 / IPv6 / hostname)
+# Same syntax as dnscrypt-proxy. Edits are picked up automatically.
+#
+# Any Cloudflare-hosted name is already rewritten to the fastest Cloudflare
+# edge IP, so you don't need rules like "*.workers.dev 104.18.32.47" anymore.
+#
+# =myapp.test            127.0.0.1
+# www.google.*           forcesafesearch.google.com

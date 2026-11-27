@@ -1,0 +1,4 @@
+# domain                 server[,server...]   (plain DNS, not encrypted)
+# Tailscale MagicDNS: macOS already sends these to Tailscale, this also makes
+# tools that bypass the system resolver (dig, nslookup) work.
+ts.net                   100.100.100.100

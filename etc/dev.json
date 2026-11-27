@@ -1,0 +1,25 @@
+{
+  "listen": ["127.0.0.1:5399"],
+  "upstreams": [
+    {"name": "quad9", "url": "https://dns.quad9.net/dns-query", "bootstrap": ["9.9.9.9", "149.112.112.112"]},
+    {"name": "cloudflare", "url": "https://cloudflare-dns.com/dns-query", "bootstrap": ["1.1.1.1", "1.0.0.1"]}
+  ],
+  "timeout": "5s",
+  "cache": {"size": 8192, "min_ttl": "1m", "max_ttl": "24h", "neg_min_ttl": "1m", "neg_max_ttl": "10m"},
+  "cloaking_file": "cloaking-rules.txt",
+  "forwarding_file": "forwarding-rules.txt",
+  "cloak_ttl": 600,
+  "block_unqualified": true,
+  "block_undelegated": true,
+  "cloudflare": {
+    "enabled": true,
+    "initial": "104.18.32.47",
+    "probe_hosts": ["www.cloudflare.com", "replvoice.khanhnd1406.workers.dev"],
+    "probe_interval": "15m",
+    "ttl_cap": 300,
+    "strip_v6": true,
+    "excludes": [],
+    "state_file": "dev-cf-best-ip"
+  },
+  "log_queries": true
+}

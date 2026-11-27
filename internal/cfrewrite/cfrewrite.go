@@ -1,0 +1,297 @@
+// Package cfrewrite rewrites DNS answers that point at Cloudflare's anycast
+// network to the Cloudflare edge IP that is currently fastest from this
+// machine. Every Cloudflare edge IP serves every proxied zone (routing is by
+// SNI / Host header), so the rewrite only changes the network path, not the
+// site that is reached.
+//
+// A Rewriter holds the current best IP (read lock-free on every response) and
+// a two-stage TLS prober that periodically picks a new one.
+package cfrewrite
+
+import (
+	"cmp"
+	"context"
+	"errors"
+	"io/fs"
+	"log/slog"
+	"net"
+	"net/netip"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/miekg/dns"
+)
+
+// Defaults applied by New for zero-valued Options fields.
+var (
+	DefaultInitial    = netip.MustParseAddr("104.18.32.47")
+	DefaultProbeHosts = []string{"www.cloudflare.com"}
+)
+
+// DefaultTTLCap is used when Options.TTLCap is 0.
+const DefaultTTLCap uint32 = 300
+
+// Names that must keep their real Cloudflare IPs (WARP, 1.1.1.1 DoH, ...).
+// They are always excluded, in addition to Options.Excludes.
+var defaultExcludes = []string{
+	"cloudflareclient.com", "cloudflare-dns.com", "one.one.one.one",
+	"cloudflare-gateway.com", "cloudflareaccess.com",
+}
+
+// DialFunc performs one probe handshake to addr:443 using host as the TLS SNI
+// and returns how long the handshake took.
+type DialFunc func(ctx context.Context, addr netip.Addr, host string) (time.Duration, error)
+
+// Options configures a Rewriter. Zero values pick sensible defaults.
+type Options struct {
+	Initial    netip.Addr    // best IP until a probe or the state file says otherwise; default DefaultInitial
+	ProbeHosts []string      // SNI hostnames used when probing; default DefaultProbeHosts
+	Interval   time.Duration // 0 = never probe automatically (only on kick)
+	TTLCap     uint32        // max TTL of rewritten records; 0 = DefaultTTLCap
+	StripV6    bool          // drop Cloudflare AAAA answers and ipv6hints
+	Excludes   []string      // extra domain suffixes never to rewrite (defaults are built in)
+	StatePath  string        // file persisting the chosen best IP; "" = no persistence
+	Logger     *slog.Logger  // nil = slog.Default()
+
+	// Dial overrides the probe handshake (tests). nil = real TCP+TLS dial
+	// to addr:443 with certificate verification and a 2 s timeout.
+	Dial DialFunc
+	// Candidates overrides stage-1 candidate generation (tests). It must
+	// include current. nil = random samples from every Cloudflare v4 range
+	// plus current.
+	Candidates func(current netip.Addr) []netip.Addr
+}
+
+// ProbeResult is the outcome of probing one address.
+type ProbeResult struct {
+	Addr  netip.Addr
+	Score time.Duration // mean handshake time; each failure counts as failPenalty
+	Fails int
+	N     int // handshakes attempted
+}
+
+// Rewriter rewrites Cloudflare answers and probes for the fastest edge IP.
+type Rewriter struct {
+	best atomic.Pointer[netip.Addr]
+
+	hosts      []string
+	interval   time.Duration
+	ttlCap     uint32
+	stripV6    bool
+	excludes   []string
+	statePath  string
+	log        *slog.Logger
+	dial       DialFunc
+	candidates func(netip.Addr) []netip.Addr
+	gap        time.Duration // pause between handshakes to the same address
+
+	probeMu sync.Mutex // serialises Probe
+
+	cbMu     sync.Mutex
+	onChange func(old, new netip.Addr)
+}
+
+const (
+	dialTimeout = 2 * time.Second
+	failPenalty = 3 * time.Second
+
+	stage1Rounds, stage1Parallel = 3, 8
+	stage2Rounds, stage2Parallel = 10, 3
+	stage2Top                    = 8
+	switchRatio                  = 0.85 // challenger must score below 85% of current
+)
+
+// New builds a Rewriter. If StatePath names a readable file holding an IPv4
+// address, that address becomes the initial best IP.
+func New(o Options) *Rewriter {
+	r := &Rewriter{
+		hosts:      slices.Clone(o.ProbeHosts),
+		interval:   o.Interval,
+		ttlCap:     cmp.Or(o.TTLCap, DefaultTTLCap),
+		stripV6:    o.StripV6,
+		excludes:   slices.Clone(defaultExcludes),
+		statePath:  o.StatePath,
+		log:        cmp.Or(o.Logger, slog.Default()),
+		dial:       o.Dial,
+		candidates: o.Candidates,
+		gap:        50 * time.Millisecond,
+	}
+	if len(r.hosts) == 0 {
+		r.hosts = slices.Clone(DefaultProbeHosts)
+	}
+	if r.dial == nil {
+		r.dial = tlsDial
+	}
+	if r.candidates == nil {
+		r.candidates = randomCandidates
+	}
+	for _, s := range o.Excludes {
+		if s = normalize(s); s != "" {
+			r.excludes = append(r.excludes, s)
+		}
+	}
+	initial := o.Initial
+	if !initial.Is4() {
+		initial = DefaultInitial
+	}
+	r.best.Store(new(initial.Unmap()))
+	r.loadState()
+	return r
+}
+
+// Best returns the current best Cloudflare IPv4 address. It is lock-free.
+func (r *Rewriter) Best() netip.Addr { return *r.best.Load() }
+
+// OnChange registers fn to be called (synchronously, from the probing
+// goroutine) after the best IP changes. A later call replaces the previous
+// callback; nil removes it. The server uses this to purge cached responses.
+func (r *Rewriter) OnChange(fn func(old, new netip.Addr)) {
+	r.cbMu.Lock()
+	r.onChange = fn
+	r.cbMu.Unlock()
+}
+
+// ---------------------------------------------------------------- rewrite --
+
+func normalize(s string) string {
+	return strings.ToLower(strings.Trim(strings.TrimSpace(s), "."))
+}
+
+func (r *Rewriter) excluded(qname string) bool {
+	name := normalize(qname)
+	return slices.ContainsFunc(r.excludes, func(s string) bool {
+		return name == s || strings.HasSuffix(name, "."+s)
+	})
+}
+
+// Rewrite replaces Cloudflare A records and HTTPS/SVCB ipv4hints in m.Answer
+// with Best(), and (with StripV6) drops Cloudflare AAAA records and
+// ipv6hints. It reports whether m changed. m is mutated in place, so the
+// caller must pass a private copy.
+func (r *Rewriter) Rewrite(m *dns.Msg) bool {
+	if m == nil || len(m.Question) == 0 || r.excluded(m.Question[0].Name) {
+		return false
+	}
+	bestIP := net.IP(r.Best().AsSlice())
+	changed := false
+	seenA := map[string]bool{}
+	out := make([]dns.RR, 0, len(m.Answer))
+
+	for _, rr := range m.Answer {
+		switch v := rr.(type) {
+		case *dns.A:
+			if inAny(cfV4, v.A) {
+				changed = true
+				owner := strings.ToLower(v.Hdr.Name)
+				if seenA[owner] {
+					continue // collapse the CF address set into one A record
+				}
+				seenA[owner] = true
+				v.A = bestIP
+				v.Hdr.Ttl = min(v.Hdr.Ttl, r.ttlCap)
+			}
+		case *dns.AAAA:
+			if r.stripV6 && inAny(cfV6, v.AAAA) {
+				changed = true
+				continue
+			}
+		case *dns.HTTPS:
+			if r.rewriteSVCB(&v.SVCB, bestIP) {
+				changed = true
+				v.Hdr.Ttl = min(v.Hdr.Ttl, r.ttlCap)
+			}
+		case *dns.SVCB:
+			if r.rewriteSVCB(v, bestIP) {
+				changed = true
+				v.Hdr.Ttl = min(v.Hdr.Ttl, r.ttlCap)
+			}
+		}
+		out = append(out, rr)
+	}
+
+	if !changed {
+		return false
+	}
+	// Signatures no longer match the rewritten records.
+	m.Answer = slices.DeleteFunc(out, func(rr dns.RR) bool { return rr.Header().Rrtype == dns.TypeRRSIG })
+	m.AuthenticatedData = false
+	return true
+}
+
+func (r *Rewriter) rewriteSVCB(s *dns.SVCB, bestIP net.IP) bool {
+	changed := false
+	vals := make([]dns.SVCBKeyValue, 0, len(s.Value))
+	for _, kv := range s.Value {
+		switch v := kv.(type) {
+		case *dns.SVCBIPv4Hint:
+			if slices.ContainsFunc(v.Hint, func(ip net.IP) bool { return inAny(cfV4, ip) }) {
+				v.Hint = []net.IP{bestIP}
+				changed = true
+			}
+		case *dns.SVCBIPv6Hint:
+			if r.stripV6 && slices.ContainsFunc(v.Hint, func(ip net.IP) bool { return inAny(cfV6, ip) }) {
+				changed = true
+				continue
+			}
+		}
+		vals = append(vals, kv)
+	}
+	s.Value = vals
+	return changed
+}
+
+// ------------------------------------------------------------------ state --
+
+func (r *Rewriter) loadState() {
+	if r.statePath == "" {
+		return
+	}
+	b, err := os.ReadFile(r.statePath)
+	if err != nil {
+		if !errors.Is(err, fs.ErrNotExist) {
+			r.log.Warn("cfrewrite: cannot read state", "path", r.statePath, "err", err)
+		}
+		return
+	}
+	a, err := netip.ParseAddr(strings.TrimSpace(string(b)))
+	if err != nil || !a.Is4() {
+		r.log.Warn("cfrewrite: ignoring invalid state", "path", r.statePath)
+		return
+	}
+	r.best.Store(new(a))
+	r.log.Info("cfrewrite: loaded best IP from state", "ip", a)
+}
+
+// saveState writes the best IP atomically (temp file + rename).
+func (r *Rewriter) saveState(a netip.Addr) {
+	if r.statePath == "" {
+		return
+	}
+	err := func() error {
+		f, err := os.CreateTemp(filepath.Dir(r.statePath), ".cfrewrite-state-*")
+		if err != nil {
+			return err
+		}
+		defer os.Remove(f.Name()) // no-op after a successful rename
+		if _, err := f.WriteString(a.String() + "\n"); err != nil {
+			f.Close()
+			return err
+		}
+		if err := f.Chmod(0o644); err != nil {
+			f.Close()
+			return err
+		}
+		if err := f.Close(); err != nil {
+			return err
+		}
+		return os.Rename(f.Name(), r.statePath)
+	}()
+	if err != nil {
+		r.log.Warn("cfrewrite: cannot save state", "path", r.statePath, "err", err)
+	}
+}
