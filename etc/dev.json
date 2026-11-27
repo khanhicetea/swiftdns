@@ -14,7 +14,7 @@
   "cloudflare": {
     "enabled": true,
     "initial": "104.18.32.47",
-    "probe_hosts": ["www.cloudflare.com", "replvoice.khanhnd1406.workers.dev"],
+    "probe_hosts": ["www.cloudflare.com", "developers.cloudflare.com"],
     "probe_interval": "15m",
     "ttl_cap": 300,
     "strip_v6": true,

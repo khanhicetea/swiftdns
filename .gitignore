@@ -2,3 +2,4 @@ bin/
 etc/dev-cf-best-ip
 *.test
 cfdns/
+dist/

@@ -1,5 +1,8 @@
 # swiftdns
 
+[![CI](https://github.com/khanhicetea/swiftdns/actions/workflows/ci.yml/badge.svg)](https://github.com/khanhicetea/swiftdns/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/khanhicetea/swiftdns)](https://github.com/khanhicetea/swiftdns/releases/latest)
+
 A fast local DNS resolver for macOS, written in Go. It replaces `dnscrypt-proxy`:
 
 - **DNS-over-HTTPS** to a pool of upstreams (Quad9 and Cloudflare by default). Reaches them through bootstrap IPs, so it never needs plain DNS. Prefers the fastest upstream (EWMA latency) and fails over automatically.
@@ -24,6 +27,12 @@ make test                                  # go test -race ./...
 ```
 
 ## Install as the system resolver
+
+Prebuilt archives for macOS, Linux and Windows (amd64 and arm64) are on the
+[releases page](https://github.com/khanhicetea/swiftdns/releases/latest). Each
+archive contains the binary, example config and the install scripts for its OS;
+unpack it and run the install command below from inside the folder.
+Releases are built by CI whenever a `v*` tag is pushed.
 
 `make dist` cross-compiles every platform into `bin/swiftdns-<os>-<arch>[.exe]`.
 

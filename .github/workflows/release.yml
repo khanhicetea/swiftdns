@@ -1,0 +1,52 @@
+name: Release
+
+# Push a tag like v0.1.0 to build every platform and publish a GitHub release.
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+
+      - name: Test
+        run: go test -race ./...
+
+      - name: Build and package
+        run: make package VERSION=${{ github.ref_name }}
+
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          cat > notes.md <<EOF
+          ## Install
+
+          Download the archive for your platform, unpack it, and from inside the folder run:
+
+          | Platform | Command |
+          |---|---|
+          | macOS (Apple Silicon / Intel) | \`sudo ./scripts/macos/install.sh\` |
+          | Linux (systemd, amd64 / arm64) | \`sudo ./scripts/linux/install.sh\` |
+          | Windows 10/11 (amd64 / arm64) | elevated PowerShell: \`powershell -ExecutionPolicy Bypass -File .\\scripts\\windows\\install.ps1\` |
+
+          Each \`scripts/<os>/uninstall\` script restores your previous DNS settings.
+          Verify downloads with \`checksums.txt\` (SHA-256).
+
+          EOF
+          prerelease=""
+          [[ "$TAG" == *-* ]] && prerelease="--prerelease"
+          gh release create "$TAG" dist/*.tar.gz dist/*.zip dist/checksums.txt \
+            --title "swiftdns $TAG" --notes-file notes.md --generate-notes --verify-tag $prerelease

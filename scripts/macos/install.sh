@@ -1,6 +1,6 @@
 #!/bin/bash
 # Install swiftdns as the system resolver on 127.0.0.1:53, replacing dnscrypt-proxy.
-# Usage: make build && sudo ./scripts/install.sh
+# Usage: make build && sudo ./scripts/macos/install.sh   (or from a release archive)
 set -euo pipefail
 [[ $EUID -eq 0 ]] || { echo "run with sudo"; exit 1; }
 cd "$(dirname "$0")/../.."
@@ -11,11 +11,16 @@ PLIST=/Library/LaunchDaemons/local.swiftdns.plist
 LOG=/var/log/swiftdns.log
 OWNER="${SUDO_USER:-root}"
 
-[[ -x ./bin/swiftdns ]] || { echo "build first: make build"; exit 1; }
+ARCH=$(uname -m); [[ $ARCH == x86_64 ]] && ARCH=amd64
+SRC=""
+for f in "bin/swiftdns-darwin-$ARCH" bin/swiftdns; do
+  if [[ -x "$f" ]] && "$f" -version >/dev/null 2>&1; then SRC="$f"; break; fi
+done
+[[ -n "$SRC" ]] || { echo "no runnable macOS binary in bin/ - run: make build"; exit 1; }
 
 echo "==> Installing $BIN"
 install -d -m 755 /usr/local/bin
-install -m 755 -o root -g wheel ./bin/swiftdns "$BIN"
+install -m 755 -o root -g wheel "$SRC" "$BIN"
 
 echo "==> Config in $ETC (existing files are kept)"
 install -d -m 755 -o "$OWNER" "$ETC"
