@@ -52,12 +52,20 @@ func expectNoReload(t *testing.T, reloads <-chan struct{}, what string) {
 	}
 }
 
+// writeFile atomically replaces path with content and the given mtime: it
+// prepares a temp file in the same directory and renames it into place, so
+// the watcher never observes a half-written state (new size, old mtime) that
+// would cause an extra reload.
 func writeFile(t *testing.T, path, content string, mtime time.Time) {
 	t.Helper()
-	if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+	tmp := path + ".tmp"
+	if err := os.WriteFile(tmp, []byte(content), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.Chtimes(path, mtime, mtime); err != nil {
+	if err := os.Chtimes(tmp, mtime, mtime); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(tmp, path); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -83,7 +91,21 @@ func TestWatch(t *testing.T) {
 			expectReload(t, reloads, "mtime change")
 		}},
 		{"size only", func(t *testing.T, path string, reloads <-chan struct{}) {
-			writeFile(t, path, "a.com 1.1.1.1 # more\n", base)
+			// Modify in place (same file) so only size, then mtime, differ.
+			f, err := os.OpenFile(path, os.O_WRONLY|os.O_APPEND, 0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, err = f.WriteString("b.com 2.2.2.2\n")
+			if cerr := f.Close(); err == nil {
+				err = cerr
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Chtimes(path, base, base); err != nil {
+				t.Fatal(err)
+			}
 			expectReload(t, reloads, "size change")
 		}},
 		{"delete then recreate", func(t *testing.T, path string, reloads <-chan struct{}) {
