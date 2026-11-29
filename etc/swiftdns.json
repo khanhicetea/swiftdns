@@ -14,7 +14,7 @@
   "cloudflare": {
     "enabled": true,
     "initial": "104.18.32.47",
-    "probe_hosts": ["www.cloudflare.com", "developers.cloudflare.com"],
+    "probe_hosts": ["cdnjs.com", "esm.sh", "getbootstrap.com", "pen.org", "d3js.org", "tailwindcss.com", "bun.sh", "hono.dev", "pydantic.dev", "astral.sh", "fastapi.tiangolo.com", "neovim.io"],
     "probe_interval": "15m",
     "ttl_cap": 300,
     "strip_v6": true,

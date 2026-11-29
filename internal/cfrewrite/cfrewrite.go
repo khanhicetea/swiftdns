@@ -28,9 +28,15 @@ import (
 )
 
 // Defaults applied by New for zero-valued Options fields.
+// DefaultProbeHosts uses standard (non-Enterprise) Cloudflare-proxied zones so
+// probing catches Edge IP Restricted (HTTP 403 Error 1034) addresses.
 var (
 	DefaultInitial    = netip.MustParseAddr("104.18.32.47")
-	DefaultProbeHosts = []string{"www.cloudflare.com"}
+	DefaultProbeHosts = []string{
+		"cdnjs.com", "esm.sh", "getbootstrap.com", "pen.org",
+		"d3js.org", "tailwindcss.com", "bun.sh", "hono.dev",
+		"pydantic.dev", "astral.sh", "fastapi.tiangolo.com", "neovim.io",
+	}
 )
 
 // DefaultTTLCap is used when Options.TTLCap is 0.
@@ -43,14 +49,20 @@ var defaultExcludes = []string{
 	"cloudflare-gateway.com", "cloudflareaccess.com",
 }
 
-// DialFunc performs one probe handshake to addr:443 using host as the TLS SNI
-// and returns how long the handshake took.
+// DialFunc performs one probe (TCP+TLS+HTTP GET /cdn-cgi/trace) to addr:443
+// using host as the TLS SNI and HTTP Host, returning how long it took.
 type DialFunc func(ctx context.Context, addr netip.Addr, host string) (time.Duration, error)
+
+// PingFunc performs one stage-1 latency check to addr:443.
+type PingFunc func(ctx context.Context, addr netip.Addr) (time.Duration, error)
+
+// ResolveFunc resolves a probe host to IPv4 addresses (typically via DoH).
+type ResolveFunc func(ctx context.Context, host string) ([]netip.Addr, error)
 
 // Options configures a Rewriter. Zero values pick sensible defaults.
 type Options struct {
 	Initial    netip.Addr    // best IP until a probe or the state file says otherwise; default DefaultInitial
-	ProbeHosts []string      // SNI hostnames used when probing; default DefaultProbeHosts
+	ProbeHosts []string      // SNI/Host names used for /cdn-cgi/trace probes (non-Enterprise zones catch Error 1034); default DefaultProbeHosts
 	Interval   time.Duration // 0 = never probe automatically (only on kick)
 	TTLCap     uint32        // max TTL of rewritten records; 0 = DefaultTTLCap
 	StripV6    bool          // drop Cloudflare AAAA answers and ipv6hints
@@ -58,12 +70,18 @@ type Options struct {
 	StatePath  string        // file persisting the chosen best IP; "" = no persistence
 	Logger     *slog.Logger  // nil = slog.Default()
 
-	// Dial overrides the probe handshake (tests). nil = real TCP+TLS dial
-	// to addr:443 with certificate verification and a 2 s timeout.
+	// Resolve resolves ProbeHosts to candidate Cloudflare IPv4 addresses.
+	// nil = random samples from every Cloudflare v4 range.
+	Resolve ResolveFunc
+	// Ping overrides stage-1 TCP connect latency probing (tests).
+	// nil = TCP connect to addr:443 when Dial is nil.
+	Ping PingFunc
+	// Dial overrides the stage-2 HTTP probe call (tests). nil = real
+	// TCP+TLS+HTTP/1.1 GET /cdn-cgi/trace to addr:443 with certificate
+	// verification and a 2 s timeout.
 	Dial DialFunc
 	// Candidates overrides stage-1 candidate generation (tests). It must
-	// include current. nil = random samples from every Cloudflare v4 range
-	// plus current.
+	// include current. When set, takes precedence over Resolve.
 	Candidates func(current netip.Addr) []netip.Addr
 }
 
@@ -85,10 +103,13 @@ type Rewriter struct {
 	stripV6    bool
 	excludes   []string
 	statePath  string
-	log        *slog.Logger
-	dial       DialFunc
-	candidates func(netip.Addr) []netip.Addr
-	gap        time.Duration // pause between handshakes to the same address
+	log         *slog.Logger
+	resolve     ResolveFunc
+	ping        PingFunc
+	dial        DialFunc
+	candidates  func(netip.Addr) []netip.Addr
+	customCands bool
+	gap         time.Duration // pause between handshakes to the same address
 
 	probeMu sync.Mutex // serialises Probe
 
@@ -116,16 +137,22 @@ func New(o Options) *Rewriter {
 		stripV6:    o.StripV6,
 		excludes:   slices.Clone(defaultExcludes),
 		statePath:  o.StatePath,
-		log:        cmp.Or(o.Logger, slog.Default()),
-		dial:       o.Dial,
-		candidates: o.Candidates,
-		gap:        50 * time.Millisecond,
+		log:         cmp.Or(o.Logger, slog.Default()),
+		resolve:     o.Resolve,
+		ping:        o.Ping,
+		dial:        o.Dial,
+		candidates:  o.Candidates,
+		customCands: o.Candidates != nil,
+		gap:         50 * time.Millisecond,
 	}
 	if len(r.hosts) == 0 {
 		r.hosts = slices.Clone(DefaultProbeHosts)
 	}
 	if r.dial == nil {
-		r.dial = tlsDial
+		r.dial = httpProbe
+		if r.ping == nil {
+			r.ping = tcpPing
+		}
 	}
 	if r.candidates == nil {
 		r.candidates = randomCandidates

@@ -91,6 +91,17 @@ func run(ctx context.Context, o opts) error {
 		return err
 	}
 
+	var ups []upstream.Resolver
+	for _, u := range cfg.Upstreams {
+		// Half of the request budget per upstream, so the pool can still fail over once.
+		d, err := upstream.NewDoH(upstream.DoHConfig{Name: u.Name, URL: u.URL, Bootstrap: u.Bootstrap}, cfg.Timeout.D()/2)
+		if err != nil {
+			return fmt.Errorf("upstream %s: %w", u.Name, err)
+		}
+		ups = append(ups, d)
+	}
+	pool := upstream.NewPool(ups...)
+
 	var rw *cfrewrite.Rewriter
 	if cfg.Cloudflare.Enabled {
 		c := cfg.Cloudflare
@@ -103,6 +114,23 @@ func run(ctx context.Context, o opts) error {
 			Excludes:   c.Excludes,
 			StatePath:  cfg.Path(c.StateFile),
 			Logger:     log,
+			Resolve: func(ctx context.Context, host string) ([]netip.Addr, error) {
+				req := new(dns.Msg)
+				req.SetQuestion(dns.Fqdn(host), dns.TypeA)
+				resp, err := pool.Exchange(ctx, req)
+				if err != nil {
+					return nil, err
+				}
+				var addrs []netip.Addr
+				for _, rr := range resp.Answer {
+					if a, ok := rr.(*dns.A); ok {
+						if ip, ok := netip.AddrFromSlice(a.A); ok {
+							addrs = append(addrs, ip.Unmap())
+						}
+					}
+				}
+				return addrs, nil
+			},
 		})
 	}
 
@@ -125,17 +153,6 @@ func run(ctx context.Context, o opts) error {
 		fmt.Println("best:", rw.Best())
 		return nil
 	}
-
-	var ups []upstream.Resolver
-	for _, u := range cfg.Upstreams {
-		// Half of the request budget per upstream, so the pool can still fail over once.
-		d, err := upstream.NewDoH(upstream.DoHConfig{Name: u.Name, URL: u.URL, Bootstrap: u.Bootstrap}, cfg.Timeout.D()/2)
-		if err != nil {
-			return fmt.Errorf("upstream %s: %w", u.Name, err)
-		}
-		ups = append(ups, d)
-	}
-	pool := upstream.NewPool(ups...)
 
 	c := cfg.Cache
 	srv := server.New(server.Options{

@@ -93,7 +93,11 @@ func Default() Config {
 		Cloudflare: Cloudflare{
 			Enabled:       true,
 			Initial:       "104.18.32.47",
-			ProbeHosts:    []string{"www.cloudflare.com"},
+			ProbeHosts: []string{
+				"cdnjs.com", "esm.sh", "getbootstrap.com", "pen.org",
+				"d3js.org", "tailwindcss.com", "bun.sh", "hono.dev",
+				"pydantic.dev", "astral.sh", "fastapi.tiangolo.com", "neovim.io",
+			},
 			ProbeInterval: Duration(15 * time.Minute),
 			TTLCap:        300,
 			StripV6:       true,

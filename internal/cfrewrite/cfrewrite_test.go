@@ -5,6 +5,8 @@ import (
 	"errors"
 	"log/slog"
 	"net"
+	"net/http"
+	"net/http/httptest"
 	"net/netip"
 	"os"
 	"path/filepath"
@@ -619,4 +621,175 @@ func TestRunInterval(t *testing.T) {
 	}
 	cancel()
 	<-done
+}
+
+func TestProbeHTTP(t *testing.T) {
+	var status atomic.Int32
+	status.Store(http.StatusOK)
+
+	ts := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet || r.URL.Path != "/cdn-cgi/trace" || r.Host != "example.com" {
+			http.Error(w, "unexpected request", http.StatusBadRequest)
+			return
+		}
+		code := int(status.Load())
+		w.WriteHeader(code)
+		if code == http.StatusForbidden {
+			_, _ = w.Write([]byte("error code: 1034"))
+		} else if code == http.StatusOK {
+			_, _ = w.Write([]byte("fl=test\n"))
+		}
+	}))
+	defer ts.Close()
+
+	target := netip.MustParseAddrPort(ts.Listener.Addr().String())
+	roots := ts.Client().Transport.(*http.Transport).TLSClientConfig.RootCAs
+
+	d, err := probeHTTP(t.Context(), target, "example.com", roots)
+	if err != nil || d < 0 {
+		t.Fatalf("200 probe = (%v, %v), want nil error", d, err)
+	}
+
+	for _, code := range []int{http.StatusForbidden, http.StatusNotFound, http.StatusInternalServerError} {
+		status.Store(int32(code))
+		if _, err := probeHTTP(t.Context(), target, "example.com", roots); err == nil {
+			t.Fatalf("HTTP %d probe succeeded, want error", code)
+		}
+	}
+
+	status.Store(http.StatusOK)
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if _, err := probeHTTP(ctx, target, "example.com", roots); err == nil {
+		t.Fatal("cancelled probe succeeded, want error")
+	}
+}
+
+func TestPingTCP(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	target := netip.MustParseAddrPort(ln.Addr().String())
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			_ = c.Close()
+		}
+	}()
+
+	d, err := pingTCP(t.Context(), target)
+	if err != nil || d < 0 {
+		t.Fatalf("pingTCP = (%v, %v), want nil error", d, err)
+	}
+
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if _, err := pingTCP(ctx, target); err == nil {
+		t.Fatal("cancelled pingTCP succeeded, want error")
+	}
+
+	_ = ln.Close()
+	if _, err := pingTCP(t.Context(), target); err == nil {
+		t.Fatal("closed port pingTCP succeeded, want error")
+	}
+}
+
+func TestProbeResolveCandidates(t *testing.T) {
+	nonCF := netip.MustParseAddr("76.76.21.123")
+	v6 := netip.MustParseAddr("2606:4700::1")
+
+	r := newTest(Options{
+		Initial:    ipA,
+		ProbeHosts: []string{"h1.example", "h2.example", "h3.example"},
+		Resolve: func(_ context.Context, host string) ([]netip.Addr, error) {
+			switch host {
+			case "h1.example":
+				return []netip.Addr{ipB, nonCF, v6, ipA}, nil
+			case "h2.example":
+				return []netip.Addr{ipB, ipC}, nil
+			default:
+				return nil, errors.New("dns failure")
+			}
+		},
+	})
+	got := r.resolveCandidates(t.Context(), ipA)
+	want := []netip.Addr{ipA, ipB, ipC}
+	if len(got) != len(want) {
+		t.Fatalf("resolveCandidates = %v, want %v", got, want)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("resolveCandidates = %v, want %v", got, want)
+		}
+	}
+
+	// Falls back to random CIDR samples when Resolve returns no usable Cloudflare IPv4s.
+	rFallback := newTest(Options{
+		Initial:    ipA,
+		ProbeHosts: []string{"h1.example"},
+		Resolve: func(_ context.Context, _ string) ([]netip.Addr, error) {
+			return []netip.Addr{nonCF}, nil
+		},
+	})
+	fb := rFallback.resolveCandidates(t.Context(), ipA)
+	if len(fb) < 20 || fb[0] != ipA {
+		t.Fatalf("fallback candidates = %v", fb)
+	}
+}
+
+func TestProbePingThenHTTP(t *testing.T) {
+	// ipC has the fastest TCP ping, but fails HTTP (e.g. Error 1034).
+	// Stage 1 uses Ping, Stage 2 uses Dial and must pick ipB instead of ipC.
+	var pingCalls, dialCalls atomic.Int64
+	r := newTest(Options{
+		Initial:    ipA,
+		ProbeHosts: []string{"h1.example", "h2.example"},
+		Resolve: func(_ context.Context, host string) ([]netip.Addr, error) {
+			if host == "h1.example" {
+				return []netip.Addr{ipB}, nil
+			}
+			return []netip.Addr{ipC}, nil
+		},
+		Ping: func(_ context.Context, addr netip.Addr) (time.Duration, error) {
+			pingCalls.Add(1)
+			switch addr {
+			case ipA:
+				return 100 * time.Millisecond, nil
+			case ipB:
+				return 50 * time.Millisecond, nil
+			case ipC:
+				return 10 * time.Millisecond, nil
+			default:
+				return 0, errors.New("unknown")
+			}
+		},
+		Dial: func(_ context.Context, addr netip.Addr, _ string) (time.Duration, error) {
+			dialCalls.Add(1)
+			switch addr {
+			case ipA:
+				return 150 * time.Millisecond, nil
+			case ipB:
+				return 70 * time.Millisecond, nil
+			case ipC:
+				return 0, errors.New("HTTP 403")
+			default:
+				return 0, errors.New("unknown")
+			}
+		},
+	})
+
+	res := r.Probe(t.Context())
+	if r.Best() != ipB {
+		t.Fatalf("best = %v, want %v (results %v)", r.Best(), ipB, res)
+	}
+	if pingCalls.Load() != 3*stage1Rounds {
+		t.Fatalf("ping calls = %d, want %d", pingCalls.Load(), 3*stage1Rounds)
+	}
+	if dialCalls.Load() != 3*stage2Rounds {
+		t.Fatalf("dial calls = %d, want %d", dialCalls.Load(), 3*stage2Rounds)
+	}
 }
