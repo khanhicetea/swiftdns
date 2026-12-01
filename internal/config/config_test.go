@@ -198,7 +198,10 @@ func TestValidationErrors(t *testing.T) {
 		{`{"timeout": "-1s"}`, []string{"timeout"}},
 		{`{"cloudflare": {"initial": "2606:4700::1"}}`, []string{"cloudflare.initial"}},
 		{`{"cloudflare": {"initial": "nope"}}`, []string{"cloudflare.initial"}},
-		{`{"cloudflare": {"probe_hosts": []}}`, []string{"probe_hosts"}},
+		{`{"cloudfront": {"initial": "nope"}}`, []string{"cloudfront.initial"}},
+		{`{"bunny": {"initial": "nope"}}`, []string{"bunny.initial"}},
+		// probe_hosts is built-in and cannot be overridden in config.
+		{`{"cloudflare": {"probe_hosts": ["example.com"]}}`, []string{"probe_hosts"}},
 		// Several problems are all reported.
 		{`{"listen": [], "upstreams": [], "timeout": "0s"}`, []string{"listen", "upstreams", "timeout"}},
 	}
@@ -215,9 +218,9 @@ func TestValidationErrors(t *testing.T) {
 		}
 	}
 
-	// Cloudflare settings are only checked when the rewrite is enabled.
-	if _, err := Load(writeConfig(t, `{"cloudflare": {"enabled": false, "initial": "", "probe_hosts": []}}`)); err != nil {
-		t.Errorf("disabled cloudflare: %v", err)
+	// CDN settings are only checked when the rewrite is enabled.
+	if _, err := Load(writeConfig(t, `{"cloudflare": {"enabled": false, "initial": ""}, "cloudfront": {"enabled": false, "initial": ""}, "bunny": {"enabled": false, "initial": ""}}`)); err != nil {
+		t.Errorf("disabled cdns: %v", err)
 	}
 }
 

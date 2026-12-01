@@ -44,9 +44,28 @@ func IsCloudflare(ip net.IP) bool {
 	return inAny(cfV4, ip) || inAny(cfV6, ip)
 }
 
+// IsCloudFront reports whether ip is in one of AWS CloudFront's published v4
+// or v6 edge ranges. IPv4-mapped IPv6 addresses are treated as IPv4.
+func IsCloudFront(ip net.IP) bool {
+	return inAny(cloudfrontV4, ip) || inAny(cloudfrontV6, ip)
+}
+
+// IsBunnyCDN reports whether ip is in BunnyCDN's published v4 or v6 edge list.
+// IPv4-mapped IPv6 addresses are treated as IPv4.
+func IsBunnyCDN(ip net.IP) bool {
+	return inAny(bunnyV4, ip) || inAny(bunnyV6, ip)
+}
+
 // randomCandidates samples random host addresses from every Cloudflare v4
 // range, with current first.
 func randomCandidates(current netip.Addr) []netip.Addr {
+	return randomCandidatesFor(cfV4, current)
+}
+
+// randomCandidatesFor samples random host addresses from v4, with current first.
+// For large prefix sets (e.g. CloudFront's 200+ prefixes), it samples a random
+// subset of prefixes so fallback probing stays bounded.
+func randomCandidatesFor(v4 []netip.Prefix, current netip.Addr) []netip.Addr {
 	seen := map[netip.Addr]bool{}
 	var out []netip.Addr
 	add := func(a netip.Addr) {
@@ -56,9 +75,22 @@ func randomCandidates(current netip.Addr) []netip.Addr {
 		}
 	}
 	add(current)
-	for _, pfx := range cfV4 {
-		n := 4
-		if pfx.Bits() <= 15 {
+
+	prefixes := v4
+	perPrefix := 4
+	if len(v4) > 30 {
+		perm := rand.Perm(len(v4))
+		limit := min(48, len(v4))
+		prefixes = make([]netip.Prefix, limit)
+		for i := range limit {
+			prefixes[i] = v4[perm[i]]
+		}
+		perPrefix = 2
+	}
+
+	for _, pfx := range prefixes {
+		n := perPrefix
+		if len(v4) <= 30 && pfx.Bits() <= 15 {
 			n = 12
 		}
 		base := pfx.Masked().Addr().As4()

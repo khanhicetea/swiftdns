@@ -46,7 +46,6 @@ type Cache struct {
 type Cloudflare struct {
 	Enabled       bool     `json:"enabled"`
 	Initial       string   `json:"initial"`
-	ProbeHosts    []string `json:"probe_hosts"`
 	ProbeInterval Duration `json:"probe_interval"`
 	TTLCap        uint32   `json:"ttl_cap"`
 	StripV6       bool     `json:"strip_v6"`
@@ -65,6 +64,8 @@ type Config struct {
 	BlockUnqualified bool       `json:"block_unqualified"`
 	BlockUndelegated bool       `json:"block_undelegated"`
 	Cloudflare       Cloudflare `json:"cloudflare"`
+	CloudFront       Cloudflare `json:"cloudfront"`
+	Bunny            Cloudflare `json:"bunny"`
 	LogQueries       bool       `json:"log_queries"`
 
 	// Dir is the directory of the config file; relative paths resolve against it.
@@ -93,11 +94,20 @@ func Default() Config {
 		Cloudflare: Cloudflare{
 			Enabled:       true,
 			Initial:       "104.18.32.47",
-			ProbeHosts: []string{
-				"cdnjs.com", "esm.sh", "getbootstrap.com", "pen.org",
-				"d3js.org", "tailwindcss.com", "bun.sh", "hono.dev",
-				"pydantic.dev", "astral.sh", "fastapi.tiangolo.com", "neovim.io",
-			},
+			ProbeInterval: Duration(15 * time.Minute),
+			TTLCap:        300,
+			StripV6:       true,
+		},
+		CloudFront: Cloudflare{
+			Enabled:       true,
+			Initial:       "13.249.231.29",
+			ProbeInterval: Duration(15 * time.Minute),
+			TTLCap:        300,
+			StripV6:       true,
+		},
+		Bunny: Cloudflare{
+			Enabled:       true,
+			Initial:       "169.150.207.215",
 			ProbeInterval: Duration(15 * time.Minute),
 			TTLCap:        300,
 			StripV6:       true,
@@ -156,13 +166,16 @@ func (c Config) Validate() error {
 	if c.Timeout <= 0 {
 		errs = append(errs, errors.New("timeout must be > 0"))
 	}
-	if c.Cloudflare.Enabled {
-		if a, err := netip.ParseAddr(c.Cloudflare.Initial); err != nil || !a.Is4() {
-			errs = append(errs, errors.New("cloudflare.initial must be an IPv4 address"))
+	validateCDN := func(name string, cdn Cloudflare) {
+		if !cdn.Enabled {
+			return
 		}
-		if len(c.Cloudflare.ProbeHosts) == 0 {
-			errs = append(errs, errors.New("cloudflare.probe_hosts must not be empty"))
+		if a, err := netip.ParseAddr(cdn.Initial); err != nil || !a.Is4() {
+			errs = append(errs, fmt.Errorf("%s.initial must be an IPv4 address", name))
 		}
 	}
+	validateCDN("cloudflare", c.Cloudflare)
+	validateCDN("cloudfront", c.CloudFront)
+	validateCDN("bunny", c.Bunny)
 	return errors.Join(errs...)
 }

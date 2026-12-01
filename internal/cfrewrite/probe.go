@@ -15,14 +15,17 @@ import (
 	"time"
 )
 
-// httpProbe performs a TCP+TLS handshake and HTTP/1.1 GET /cdn-cgi/trace to
-// addr:443 with host as SNI and Host, rejecting restricted IPs (e.g. HTTP 403
-// Error 1034) and verifying the TLS certificate.
-func httpProbe(ctx context.Context, addr netip.Addr, host string) (time.Duration, error) {
-	return probeHTTP(ctx, netip.AddrPortFrom(addr, 443), host, nil)
+// httpProbe performs a TCP+TLS handshake and provider HTTP probe to addr:443
+// with host as SNI and Host, verifying the TLS certificate and status code.
+func (r *Rewriter) httpProbe(ctx context.Context, addr netip.Addr, host string) (time.Duration, error) {
+	return probeHTTPWith(ctx, netip.AddrPortFrom(addr, 443), host, r.probeMethod, r.probePath, r.acceptStatus, nil)
 }
 
 func probeHTTP(ctx context.Context, target netip.AddrPort, host string, roots *x509.CertPool) (time.Duration, error) {
+	return probeHTTPWith(ctx, target, host, http.MethodGet, "/cdn-cgi/trace", nil, roots)
+}
+
+func probeHTTPWith(ctx context.Context, target netip.AddrPort, host, method, path string, acceptStatus func(int) bool, roots *x509.CertPool) (time.Duration, error) {
 	ctx, cancel := context.WithTimeout(ctx, dialTimeout)
 	defer cancel()
 
@@ -46,7 +49,7 @@ func probeHTTP(ctx context.Context, target netip.AddrPort, host string, roots *x
 	stop := context.AfterFunc(ctx, func() { _ = conn.SetDeadline(time.Now()) })
 	defer stop()
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "https://"+host+"/cdn-cgi/trace", nil)
+	req, err := http.NewRequestWithContext(ctx, method, "https://"+host+path, nil)
 	if err != nil {
 		return 0, err
 	}
@@ -59,7 +62,11 @@ func probeHTTP(ctx context.Context, target netip.AddrPort, host string, roots *x
 		return 0, err
 	}
 	_ = resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
+	ok := resp.StatusCode == http.StatusOK
+	if acceptStatus != nil {
+		ok = acceptStatus(resp.StatusCode)
+	}
+	if !ok {
 		return 0, fmt.Errorf("probe %s via %s: HTTP %d", host, target.Addr(), resp.StatusCode)
 	}
 	return time.Since(start), nil
@@ -105,12 +112,12 @@ func (r *Rewriter) resolveCandidates(ctx context.Context, cur netip.Addr) []neti
 
 	seen := map[netip.Addr]bool{}
 	var out []netip.Addr
-	add := func(a netip.Addr, mustCF bool) {
+	add := func(a netip.Addr, mustMatch bool) {
 		a = a.Unmap()
 		if !a.Is4() || seen[a] {
 			return
 		}
-		if mustCF && !inAny(cfV4, net.IP(a.AsSlice())) {
+		if mustMatch && !inAny(r.v4, net.IP(a.AsSlice())) {
 			return
 		}
 		seen[a] = true
@@ -123,8 +130,8 @@ func (r *Rewriter) resolveCandidates(ctx context.Context, cur netip.Addr) []neti
 		}
 	}
 	if len(out) <= 1 {
-		r.log.Warn("cfrewrite: probe host resolution yielded no Cloudflare IPs, falling back to random CIDR samples")
-		return randomCandidates(cur)
+		r.log.Warn("cfrewrite: probe host resolution yielded no CDN IPs, falling back to random CIDR samples", "provider", r.name)
+		return r.candidates(cur)
 	}
 	return out
 }
@@ -134,7 +141,8 @@ type probeStepFunc func(ctx context.Context, addr netip.Addr, round int) (time.D
 // measure does up to n probes to addr using step.
 func (r *Rewriter) measure(ctx context.Context, addr netip.Addr, n int, step probeStepFunc) ProbeResult {
 	res := ProbeResult{Addr: addr}
-	var total time.Duration
+	var total, okTotal time.Duration
+	var oks int
 	for i := range n {
 		if i > 0 && r.gap > 0 {
 			select {
@@ -152,7 +160,12 @@ func (r *Rewriter) measure(ctx context.Context, addr netip.Addr, n int, step pro
 			total += failPenalty
 		} else {
 			total += d
+			okTotal += d
+			oks++
 		}
+	}
+	if oks > 0 {
+		res.Ping = okTotal / time.Duration(oks)
 	}
 	if res.N == 0 {
 		res.Score = failPenalty
@@ -180,16 +193,30 @@ func (r *Rewriter) measureAll(ctx context.Context, addrs []netip.Addr, n, parall
 	return results
 }
 
+// ranked reports whether res passed the HTTPS filter and has a ping to rank by.
+func (res ProbeResult) ranked() bool { return res.Fails == 0 && res.Ping > 0 }
+
+// key is the value candidates are compared on: ping for ranked results,
+// otherwise the HTTPS score.
+func (res ProbeResult) key() time.Duration {
+	if res.ranked() {
+		return res.Ping
+	}
+	return res.Score
+}
+
 // Probe finds the fastest Cloudflare edge IP and switches Best to it when it
-// scores below 85% of the current IP (hysteresis against flapping).
+// has a ping (or score) below 90% of the current IP (hysteresis against flapping).
 //
 // Candidates come from resolving ProbeHosts (when Resolve is configured) or
 // random CIDR sampling, plus the current best IP. Stage 1 runs fast TCP
-// connect latency checks (3 rounds each, 8 in parallel) to shortlist the 8
+// connect latency checks (5 rounds each, 8 in parallel) to shortlist the 8
 // fastest reachable candidates with no failures. Stage 2 verifies those
 // candidates plus the current best using full TLS + HTTP GET /cdn-cgi/trace
-// probes (10 rounds each, rotating ProbeHosts). It returns the stage-2 results,
-// fastest first. Concurrent calls are serialised. A cancelled ctx never
+// probes (10 rounds each, rotating ProbeHosts); any IP with a failure is out.
+// Stage 3 re-pings the survivors (10 rounds) and ranks them by average ping.
+// Without a Ping function, stage 2 scores rank instead. It returns the results,
+// best first. Concurrent calls are serialised. A cancelled ctx never
 // switches the best IP.
 func (r *Rewriter) Probe(ctx context.Context) []ProbeResult {
 	r.probeMu.Lock()
@@ -231,16 +258,48 @@ func (r *Rewriter) Probe(ctx context.Context) []ProbeResult {
 		return final
 	}
 
+	// Stage 3: HTTPS only filters (Fails == 0 means the IP really serves
+	// traffic); the survivors are ranked by TCP ping, which is far less noisy
+	// than full handshake time.
+	if r.ping != nil {
+		var healthy []netip.Addr
+		for _, res := range final {
+			if res.Fails == 0 {
+				healthy = append(healthy, res.Addr)
+			}
+		}
+		pingStep := func(ctx context.Context, addr netip.Addr, _ int) (time.Duration, error) {
+			return r.ping(ctx, addr)
+		}
+		pings := r.measureAll(ctx, healthy, stage3Rounds, stage2Parallel, pingStep)
+		for i := range final {
+			if j := slices.IndexFunc(pings, func(p ProbeResult) bool { return p.Addr == final[i].Addr }); j >= 0 {
+				final[i].Ping = pings[j].Ping
+			}
+		}
+		slices.SortStableFunc(final, func(a, b ProbeResult) int {
+			if a.ranked() != b.ranked() {
+				if a.ranked() {
+					return -1
+				}
+				return 1
+			}
+			return cmp.Compare(a.key(), b.key())
+		})
+	}
+
 	winner := final[0]
 	curRes := final[slices.IndexFunc(final, func(res ProbeResult) bool { return res.Addr == cur })]
 	switch {
 	case winner.Addr == cur:
-		r.log.Info("cfrewrite: keeping best IP", "ip", cur,
-			"score", curRes.Score.Round(time.Millisecond), "fails", curRes.Fails)
-	case float64(winner.Score) < switchRatio*float64(curRes.Score):
-		r.log.Info("cfrewrite: switching best IP",
+		r.log.Info("cfrewrite: keeping best IP", "provider", r.name, "ip", cur,
+			"score", curRes.Score.Round(time.Millisecond), "avg_ping", curRes.Ping.Round(time.Millisecond), "fails", curRes.Fails)
+	case winner.ranked() && !curRes.ranked() || float64(winner.key()) < switchRatio*float64(curRes.key()):
+		r.log.Info("cfrewrite: switching best IP", "provider", r.name,
 			"from", cur, "from_score", curRes.Score.Round(time.Millisecond),
-			"to", winner.Addr, "to_score", winner.Score.Round(time.Millisecond))
+			"from_avg_ping", curRes.Ping.Round(time.Millisecond),
+			"to", winner.Addr, "to_score", winner.Score.Round(time.Millisecond),
+			"to_avg_ping", winner.Ping.Round(time.Millisecond))
 		r.best.Store(new(winner.Addr))
 		r.saveState(winner.Addr)
 		r.cbMu.Lock()
@@ -250,9 +309,10 @@ func (r *Rewriter) Probe(ctx context.Context) []ProbeResult {
 			fn(cur, winner.Addr)
 		}
 	default:
-		r.log.Info("cfrewrite: keeping best IP (challenger not 15% faster)", "ip", cur,
-			"score", curRes.Score.Round(time.Millisecond), "challenger", winner.Addr,
-			"challenger_score", winner.Score.Round(time.Millisecond))
+		r.log.Info("cfrewrite: keeping best IP (challenger not 10% faster)", "provider", r.name, "ip", cur,
+			"score", curRes.Score.Round(time.Millisecond), "avg_ping", curRes.Ping.Round(time.Millisecond),
+			"challenger", winner.Addr, "challenger_score", winner.Score.Round(time.Millisecond),
+			"challenger_avg_ping", winner.Ping.Round(time.Millisecond))
 	}
 	return final
 }
@@ -271,7 +331,7 @@ func (r *Rewriter) Run(ctx context.Context, kick <-chan struct{}) {
 			return
 		case <-tick:
 		case <-kick:
-			r.log.Info("cfrewrite: probe triggered by kick")
+			r.log.Info("cfrewrite: probe triggered by kick", "provider", r.name)
 		}
 	}
 }

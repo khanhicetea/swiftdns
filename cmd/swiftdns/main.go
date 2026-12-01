@@ -102,37 +102,44 @@ func run(ctx context.Context, o opts) error {
 	}
 	pool := upstream.NewPool(ups...)
 
-	var rw *cfrewrite.Rewriter
-	if cfg.Cloudflare.Enabled {
-		c := cfg.Cloudflare
-		rw = cfrewrite.New(cfrewrite.Options{
-			Initial:    netip.MustParseAddr(c.Initial),
-			ProbeHosts: c.ProbeHosts,
-			Interval:   c.ProbeInterval.D(),
-			TTLCap:     c.TTLCap,
-			StripV6:    c.StripV6,
-			Excludes:   c.Excludes,
-			StatePath:  cfg.Path(c.StateFile),
-			Logger:     log,
-			Resolve: func(ctx context.Context, host string) ([]netip.Addr, error) {
-				req := new(dns.Msg)
-				req.SetQuestion(dns.Fqdn(host), dns.TypeA)
-				resp, err := pool.Exchange(ctx, req)
-				if err != nil {
-					return nil, err
+	resolveA := func(ctx context.Context, host string) ([]netip.Addr, error) {
+		req := new(dns.Msg)
+		req.SetQuestion(dns.Fqdn(host), dns.TypeA)
+		resp, err := pool.Exchange(ctx, req)
+		if err != nil {
+			return nil, err
+		}
+		var addrs []netip.Addr
+		for _, rr := range resp.Answer {
+			if a, ok := rr.(*dns.A); ok {
+				if ip, ok := netip.AddrFromSlice(a.A); ok {
+					addrs = append(addrs, ip.Unmap())
 				}
-				var addrs []netip.Addr
-				for _, rr := range resp.Answer {
-					if a, ok := rr.(*dns.A); ok {
-						if ip, ok := netip.AddrFromSlice(a.A); ok {
-							addrs = append(addrs, ip.Unmap())
-						}
-					}
-				}
-				return addrs, nil
-			},
-		})
+			}
+		}
+		return addrs, nil
 	}
+
+	var rws []*cfrewrite.Rewriter
+	addRewriter := func(provider *cfrewrite.Provider, c config.Cloudflare) {
+		if !c.Enabled {
+			return
+		}
+		rws = append(rws, cfrewrite.New(cfrewrite.Options{
+			Provider:  provider,
+			Initial:   netip.MustParseAddr(c.Initial),
+			Interval:  c.ProbeInterval.D(),
+			TTLCap:    c.TTLCap,
+			StripV6:   c.StripV6,
+			Excludes:  c.Excludes,
+			StatePath: cfg.Path(c.StateFile),
+			Logger:    log,
+			Resolve:   resolveA,
+		}))
+	}
+	addRewriter(&cfrewrite.CloudflareProvider, cfg.Cloudflare)
+	addRewriter(&cfrewrite.CloudFrontProvider, cfg.CloudFront)
+	addRewriter(&cfrewrite.BunnyProvider, cfg.Bunny)
 
 	// Register early: until Notify is called, SIGHUP/SIGUSR1/SIGUSR2 kill the process.
 	// (Windows has no such signals; there, rules hot-reload and stats are logged hourly.)
@@ -143,14 +150,20 @@ func run(ctx context.Context, o opts) error {
 	}
 
 	if probeOnly {
-		if rw == nil {
-			return fmt.Errorf("cloudflare rewrite is disabled in %s", cfgPath)
+		if len(rws) == 0 {
+			return fmt.Errorf("no CDN rewriters are enabled in %s", cfgPath)
 		}
-		fmt.Printf("%-16s %10s %6s\n", "IP", "score", "fails")
-		for _, r := range rw.Probe(ctx) {
-			fmt.Printf("%-16s %10s %3d/%d\n", r.Addr, r.Score.Round(time.Millisecond), r.Fails, r.N)
+		for i, rw := range rws {
+			if i > 0 {
+				fmt.Println()
+			}
+			fmt.Printf("=== %s ===\n", rw.Name())
+			fmt.Printf("%-16s %10s %10s %6s\n", "IP", "score", "avg_ping", "fails")
+			for _, r := range rw.Probe(ctx) {
+				fmt.Printf("%-16s %10s %10s %3d/%d\n", r.Addr, r.Score.Round(time.Millisecond), r.Ping.Round(time.Millisecond), r.Fails, r.N)
+			}
+			fmt.Println("best:", rw.Best())
 		}
-		fmt.Println("best:", rw.Best())
 		return nil
 	}
 
@@ -161,7 +174,7 @@ func run(ctx context.Context, o opts) error {
 			Size: c.Size, MinTTL: c.MinTTL.D(), MaxTTL: c.MaxTTL.D(),
 			NegMinTTL: c.NegMinTTL.D(), NegMaxTTL: c.NegMaxTTL.D(),
 		}),
-		Rewriter:         rw,
+		Rewriters:        rws,
 		Timeout:          cfg.Timeout.D(),
 		CloakTTL:         cfg.CloakTTL,
 		BlockUnqualified: cfg.BlockUnqualified,
@@ -234,21 +247,23 @@ func run(ctx context.Context, o opts) error {
 			go func() { errs <- fmt.Errorf("%s %s: %w", s.Net, addr, s.ActivateAndServe()) }()
 		}
 	}
-	log.Info("swiftdns started", "version", version, "listen", cfg.Listen, "upstreams", len(ups), "cloudflare_rewrite", rw != nil)
+	log.Info("swiftdns started", "version", version, "listen", cfg.Listen, "upstreams", len(ups),
+		"cloudflare_rewrite", cfg.Cloudflare.Enabled, "cloudfront_rewrite", cfg.CloudFront.Enabled, "bunny_rewrite", cfg.Bunny.Enabled)
 
 	go pool.Warmup(ctx)
 
-	kick := make(chan struct{}, 1)
-	if rw != nil {
-		go rw.Run(ctx, kick)
+	kicks := make([]chan struct{}, len(rws))
+	for i, rw := range rws {
+		kicks[i] = make(chan struct{}, 1)
+		go rw.Run(ctx, kicks[i])
 	}
 
 	logStats := func() {
 		st := srv.Stats()
 		log.Info("stats", "queries", st.Queries, "cache_hits", st.CacheHits, "upstream", st.Upstream,
-			"errors", st.Errors, "cf_rewritten", st.Rewritten, "local", st.Local)
-		if rw != nil {
-			log.Info("cloudflare", "best", rw.Best())
+			"errors", st.Errors, "cdn_rewritten", st.Rewritten, "local", st.Local)
+		for _, rw := range rws {
+			log.Info(rw.Name(), "best", rw.Best())
 		}
 		for _, u := range pool.Stats() {
 			log.Info("upstream", "name", u.Name, "ewma", u.EWMA.Round(time.Millisecond), "queries", u.Queries, "errors", u.Errors)
@@ -274,9 +289,11 @@ func run(ctx context.Context, o opts) error {
 			case actReload:
 				reload()
 			case actProbe:
-				select {
-				case kick <- struct{}{}:
-				default:
+				for _, ch := range kicks {
+					select {
+					case ch <- struct{}{}:
+					default:
+					}
 				}
 			case actStats:
 				logStats()

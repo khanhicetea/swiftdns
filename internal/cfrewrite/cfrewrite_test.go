@@ -402,14 +402,14 @@ func TestProbePicksFastest(t *testing.T) {
 func TestProbeHysteresisKeeps(t *testing.T) {
 	f := &fakeNet{lat: map[netip.Addr]time.Duration{
 		ipA: 100 * time.Millisecond,
-		ipB: 90 * time.Millisecond, // only 10% better
+		ipB: 95 * time.Millisecond, // only 5% better
 	}}
 	r := probeRewriter(t, f, ipA, "")
 	var fired atomic.Bool
 	r.OnChange(func(_, _ netip.Addr) { fired.Store(true) })
 	res := r.Probe(t.Context())
 	if r.Best() != ipA {
-		t.Fatalf("switched to %v despite <15%% improvement (%v)", r.Best(), res)
+		t.Fatalf("switched to %v despite <10%% improvement (%v)", r.Best(), res)
 	}
 	if res[0].Addr != ipB {
 		t.Fatalf("expected challenger ranked first: %v", res)
@@ -786,10 +786,141 @@ func TestProbePingThenHTTP(t *testing.T) {
 	if r.Best() != ipB {
 		t.Fatalf("best = %v, want %v (results %v)", r.Best(), ipB, res)
 	}
-	if pingCalls.Load() != 3*stage1Rounds {
-		t.Fatalf("ping calls = %d, want %d", pingCalls.Load(), 3*stage1Rounds)
+	// stage 1 pings A, B, C; stage 3 re-pings only the HTTPS survivors A and B.
+	if want := int64(3*stage1Rounds + 2*stage3Rounds); pingCalls.Load() != want {
+		t.Fatalf("ping calls = %d, want %d", pingCalls.Load(), want)
 	}
 	if dialCalls.Load() != 3*stage2Rounds {
 		t.Fatalf("dial calls = %d, want %d", dialCalls.Load(), 3*stage2Rounds)
+	}
+}
+
+func TestProbeRanksHealthyByPing(t *testing.T) {
+	// ipB has the better HTTPS score but ipC has the better ping; both pass
+	// the HTTPS filter, so ping decides. ipD has the best ping but fails HTTPS.
+	ping := map[netip.Addr]time.Duration{
+		ipA: 100 * time.Millisecond, ipB: 60 * time.Millisecond,
+		ipC: 30 * time.Millisecond, ipD: 5 * time.Millisecond,
+	}
+	dial := map[netip.Addr]time.Duration{
+		ipA: 300 * time.Millisecond, ipB: 150 * time.Millisecond, ipC: 200 * time.Millisecond,
+	}
+	r := newTest(Options{
+		Initial:    ipA,
+		ProbeHosts: []string{"h1.example"},
+		Candidates: func(cur netip.Addr) []netip.Addr { return []netip.Addr{cur, ipB, ipC, ipD} },
+		Ping:       func(_ context.Context, a netip.Addr) (time.Duration, error) { return ping[a], nil },
+		Dial: func(_ context.Context, a netip.Addr, _ string) (time.Duration, error) {
+			if d, ok := dial[a]; ok {
+				return d, nil
+			}
+			return 0, errors.New("HTTP 403")
+		},
+	})
+	res := r.Probe(t.Context())
+	if r.Best() != ipC {
+		t.Fatalf("best = %v, want %v (results %v)", r.Best(), ipC, res)
+	}
+	if res[0].Addr != ipC || res[0].Ping != 30*time.Millisecond {
+		t.Fatalf("results = %v", res)
+	}
+}
+
+func TestCloudFrontProviderRewrite(t *testing.T) {
+	if !IsCloudFront(net.ParseIP("13.249.231.29")) {
+		t.Fatal("13.249.231.29 should match CloudFront v4")
+	}
+	if !IsCloudFront(net.ParseIP("2600:9000:2000::1")) {
+		t.Fatal("2600:9000:2000::1 should match CloudFront v6")
+	}
+	if IsCloudFront(net.ParseIP("104.18.32.47")) {
+		t.Fatal("104.18.32.47 (Cloudflare) must not match CloudFront")
+	}
+
+	best := netip.MustParseAddr("13.35.36.15")
+	rw := New(Options{
+		Provider: &CloudFrontProvider,
+		Initial:  best,
+		StripV6:  true,
+		Logger:   slog.New(slog.DiscardHandler),
+	})
+	if rw.Name() != "cloudfront" {
+		t.Fatalf("Name() = %q, want cloudfront", rw.Name())
+	}
+
+	// Rewrites CloudFront A and strips CloudFront AAAA.
+	m := new(dns.Msg)
+	m.SetQuestion("www.figma.com.", dns.TypeA)
+	m.Answer = []dns.RR{
+		&dns.A{Hdr: dns.RR_Header{Name: "www.figma.com.", Rrtype: dns.TypeA, Class: dns.ClassINET, Ttl: 600}, A: net.ParseIP("99.86.18.28")},
+		&dns.A{Hdr: dns.RR_Header{Name: "www.figma.com.", Rrtype: dns.TypeA, Class: dns.ClassINET, Ttl: 600}, A: net.ParseIP("99.86.18.30")},
+		&dns.AAAA{Hdr: dns.RR_Header{Name: "www.figma.com.", Rrtype: dns.TypeAAAA, Class: dns.ClassINET, Ttl: 600}, AAAA: net.ParseIP("2600:9000:2000::1")},
+	}
+	if !rw.Rewrite(m) {
+		t.Fatal("expected CloudFront message to be rewritten")
+	}
+	if len(m.Answer) != 1 {
+		t.Fatalf("len(Answer) = %d, want 1", len(m.Answer))
+	}
+	if got := m.Answer[0].(*dns.A).A.String(); got != best.String() {
+		t.Fatalf("rewritten A = %s, want %s", got, best)
+	}
+
+	// Does not touch Cloudflare IPs.
+	cfMsg := new(dns.Msg)
+	cfMsg.SetQuestion("bun.sh.", dns.TypeA)
+	cfMsg.Answer = []dns.RR{
+		&dns.A{Hdr: dns.RR_Header{Name: "bun.sh.", Rrtype: dns.TypeA, Class: dns.ClassINET, Ttl: 300}, A: net.ParseIP("104.18.32.47")},
+	}
+	if rw.Rewrite(cfMsg) {
+		t.Fatal("CloudFront rewriter must not rewrite Cloudflare IPs")
+	}
+
+	// Fallback random candidate sampling is bounded for large prefix lists.
+	cands := randomCandidatesFor(cloudfrontV4, best)
+	if len(cands) == 0 || cands[0] != best || len(cands) > 100 {
+		t.Fatalf("unexpected CloudFront random candidate count: %d (first=%v)", len(cands), cands[0])
+	}
+}
+
+func TestBunnyProviderRewrite(t *testing.T) {
+	if !IsBunnyCDN(net.ParseIP("138.199.46.68")) {
+		t.Fatal("138.199.46.68 should match BunnyCDN v4")
+	}
+	if !IsBunnyCDN(net.ParseIP("2400:52e0:1500::714:1")) {
+		t.Fatal("2400:52e0:1500::714:1 should match BunnyCDN v6")
+	}
+	if IsBunnyCDN(net.ParseIP("104.18.32.47")) {
+		t.Fatal("104.18.32.47 (Cloudflare) must not match BunnyCDN")
+	}
+
+	best := netip.MustParseAddr("169.150.207.215")
+	rw := New(Options{
+		Provider: &BunnyProvider,
+		Initial:  best,
+		StripV6:  true,
+		Logger:   slog.New(slog.DiscardHandler),
+	})
+	if rw.Name() != "bunny" {
+		t.Fatalf("Name() = %q, want bunny", rw.Name())
+	}
+
+	m := new(dns.Msg)
+	m.SetQuestion("fonts.bunny.net.", dns.TypeA)
+	m.Answer = []dns.RR{
+		&dns.A{Hdr: dns.RR_Header{Name: "fonts.bunny.net.", Rrtype: dns.TypeA, Class: dns.ClassINET, Ttl: 600}, A: net.ParseIP("84.17.38.250")},
+		&dns.AAAA{Hdr: dns.RR_Header{Name: "fonts.bunny.net.", Rrtype: dns.TypeAAAA, Class: dns.ClassINET, Ttl: 600}, AAAA: net.ParseIP("2400:52e0:1500::714:1")},
+	}
+	if !rw.Rewrite(m) {
+		t.Fatal("expected BunnyCDN message to be rewritten")
+	}
+	if len(m.Answer) != 1 || m.Answer[0].(*dns.A).A.String() != best.String() {
+		t.Fatalf("rewritten Answer = %v, want single A %s", m.Answer, best)
+	}
+
+	// Fallback random candidate sampling works on /32 edge IP lists too.
+	cands := randomCandidatesFor(bunnyV4, best)
+	if len(cands) == 0 || cands[0] != best || len(cands) > 100 {
+		t.Fatalf("unexpected BunnyCDN random candidate count: %d (first=%v)", len(cands), cands[0])
 	}
 }

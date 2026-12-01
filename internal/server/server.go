@@ -39,10 +39,11 @@ const (
 )
 
 type Options struct {
-	Upstream         upstream.Resolver   // required: DoH pool
-	Cache            *cache.Cache        // optional
-	Rewriter         *cfrewrite.Rewriter // optional: Cloudflare best-IP rewrite
-	Timeout          time.Duration       // per query; default 5s
+	Upstream         upstream.Resolver     // required: DoH pool
+	Cache            *cache.Cache          // optional
+	Rewriter         *cfrewrite.Rewriter   // optional: single CDN best-IP rewrite (deprecated in favour of Rewriters)
+	Rewriters        []*cfrewrite.Rewriter // optional: CDN best-IP rewrites applied in order
+	Timeout          time.Duration         // per query; default 5s
 	CloakTTL         uint32
 	BlockUnqualified bool // NXDOMAIN for single-label A/AAAA queries
 	BlockUndelegated bool // NXDOMAIN for private-use TLDs and private reverse zones
@@ -54,12 +55,13 @@ type Options struct {
 }
 
 type Server struct {
-	o      Options
-	log    *slog.Logger
-	cloak  atomic.Pointer[rules.Cloaking]
-	fwd    atomic.Pointer[rules.Forwarding]
-	plains sync.Map // addr -> upstream.Resolver
-	flight group
+	o         Options
+	rewriters []*cfrewrite.Rewriter
+	log       *slog.Logger
+	cloak     atomic.Pointer[rules.Cloaking]
+	fwd       atomic.Pointer[rules.Forwarding]
+	plains    sync.Map // addr -> upstream.Resolver
+	flight    group
 
 	queries, cacheHits, upstreamQ, errs, rewritten, local atomic.Uint64
 }
@@ -73,7 +75,16 @@ func New(o Options) *Server {
 			return upstream.NewPlain(addr, addr, min(2*time.Second, o.Timeout/2))
 		}
 	}
-	return &Server{o: o, log: cmp.Or(o.Logger, slog.Default())}
+	var rws []*cfrewrite.Rewriter
+	if o.Rewriter != nil {
+		rws = append(rws, o.Rewriter)
+	}
+	for _, rw := range o.Rewriters {
+		if rw != nil {
+			rws = append(rws, rw)
+		}
+	}
+	return &Server{o: o, rewriters: rws, log: cmp.Or(o.Logger, slog.Default())}
 }
 
 func (s *Server) SetCloaking(c *rules.Cloaking)     { s.cloak.Store(c) }
@@ -121,8 +132,13 @@ func (s *Server) ServeDNS(w dns.ResponseWriter, req *dns.Msg) {
 	resp, src := s.Resolve(ctx, req)
 
 	rewritten := false
-	if s.o.Rewriter != nil && src != SrcCloak && resp.Rcode == dns.RcodeSuccess {
-		if rewritten = s.o.Rewriter.Rewrite(resp); rewritten {
+	if len(s.rewriters) > 0 && src != SrcCloak && resp.Rcode == dns.RcodeSuccess {
+		for _, rw := range s.rewriters {
+			if rw.Rewrite(resp) {
+				rewritten = true
+			}
+		}
+		if rewritten {
 			s.rewritten.Add(1)
 		}
 	}
