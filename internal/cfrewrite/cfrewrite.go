@@ -1,8 +1,9 @@
 // Package cfrewrite rewrites DNS answers that point at Cloudflare's anycast
 // network to the Cloudflare edge IP that is currently fastest from this
-// machine. Every Cloudflare edge IP serves every proxied zone (routing is by
-// SNI / Host header), so the rewrite only changes the network path, not the
-// site that is reached.
+// machine. Every Cloudflare edge IP serves every HTTP-proxied zone (routing is
+// by SNI / Host header), so the rewrite only changes the network path, not the
+// site that is reached. Services bound to specific IPs (Spectrum, tunnels,
+// mail, NTP, ...) are left alone: see KeepV4 and defaultExcludes.
 //
 // A Rewriter holds the current best IP (read lock-free on every response) and
 // a two-stage TLS prober that periodically picks a new one.
@@ -34,6 +35,7 @@ type Provider struct {
 	Name            string
 	V4              []netip.Prefix
 	V6              []netip.Prefix
+	KeepV4          []netip.Prefix // parts of V4 with dedicated services; never rewritten or probed
 	DefaultInitial  netip.Addr
 	DefaultHosts    []string
 	DefaultExcludes []string
@@ -77,6 +79,13 @@ var defaultExcludes = []string{
 	"cloudflareclient.com", "cloudflare-dns.com", "one.one.one.one",
 	"cloudflare-gateway.com", "cloudflareaccess.com",
 	"pacloudflare.com",
+	// Non-HTTP services that only listen on their own IPs.
+	"argotunnel.com",                             // cloudflared tunnels (7844)
+	"mx.cloudflare.net",                          // Email Routing (25)
+	"ns.cloudflare.com",                          // authoritative DNS (53)
+	"time.cloudflare.com",                        // NTP (123)
+	"stun.cloudflare.com", "turn.cloudflare.com", // Realtime (3478)
+	"live.cloudflare.com", // Stream live ingest (1935)
 }
 
 // Built-in CDN provider profiles.
@@ -85,6 +94,7 @@ var (
 		Name:            "cloudflare",
 		V4:              cfV4,
 		V6:              cfV6,
+		KeepV4:          cfKeepV4,
 		DefaultInitial:  DefaultInitial,
 		DefaultHosts:    DefaultProbeHosts,
 		DefaultExcludes: defaultExcludes,
@@ -166,6 +176,7 @@ type Rewriter struct {
 	name         string
 	v4           []netip.Prefix
 	v6           []netip.Prefix
+	keepV4       []netip.Prefix
 	probeMethod  string
 	probePath    string
 	acceptStatus func(int) bool
@@ -211,6 +222,7 @@ func New(o Options) *Rewriter {
 		name:         cmp.Or(p.Name, "cloudflare"),
 		v4:           p.V4,
 		v6:           p.V6,
+		keepV4:       p.KeepV4,
 		probeMethod:  cmp.Or(p.ProbeMethod, http.MethodGet),
 		probePath:    cmp.Or(p.ProbePath, "/cdn-cgi/trace"),
 		acceptStatus: p.AcceptStatus,
@@ -285,6 +297,12 @@ func (r *Rewriter) excluded(qname string) bool {
 	})
 }
 
+// rewritable reports whether ip is a shared edge address of the provider, i.e.
+// one that any other edge IP can stand in for.
+func (r *Rewriter) rewritable(ip net.IP) bool {
+	return inAny(r.v4, ip) && !inAny(r.keepV4, ip)
+}
+
 // Rewrite replaces Cloudflare A records and HTTPS/SVCB ipv4hints in m.Answer
 // with Best(), and (with StripV6) drops Cloudflare AAAA records and
 // ipv6hints. It reports whether m changed. m is mutated in place, so the
@@ -306,7 +324,7 @@ func (r *Rewriter) Rewrite(m *dns.Msg) bool {
 	for _, rr := range m.Answer {
 		switch v := rr.(type) {
 		case *dns.A:
-			if inAny(r.v4, v.A) {
+			if r.rewritable(v.A) {
 				changed = true
 				owner := strings.ToLower(v.Hdr.Name)
 				if seenA[owner] {
@@ -350,7 +368,7 @@ func (r *Rewriter) rewriteSVCB(s *dns.SVCB, bestIP net.IP) bool {
 	for _, kv := range s.Value {
 		switch v := kv.(type) {
 		case *dns.SVCBIPv4Hint:
-			if slices.ContainsFunc(v.Hint, func(ip net.IP) bool { return inAny(r.v4, ip) }) {
+			if slices.ContainsFunc(v.Hint, r.rewritable) {
 				v.Hint = []net.IP{bestIP}
 				changed = true
 			}

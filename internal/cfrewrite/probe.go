@@ -117,7 +117,7 @@ func (r *Rewriter) resolveCandidates(ctx context.Context, cur netip.Addr) []neti
 		if !a.Is4() || seen[a] {
 			return
 		}
-		if mustMatch && !inAny(r.v4, net.IP(a.AsSlice())) {
+		if mustMatch && !r.rewritable(net.IP(a.AsSlice())) {
 			return
 		}
 		seen[a] = true

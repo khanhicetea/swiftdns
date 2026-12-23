@@ -21,6 +21,10 @@ var (
 	)
 )
 
+// cfKeepV4 is Cloudflare Spectrum: each IP proxies one customer's TCP/UDP
+// service (e.g. SSH on gitlab.com), often with no CNAME that gives it away.
+var cfKeepV4 = mustPrefixes("172.65.0.0/16")
+
 func mustPrefixes(ss ...string) []netip.Prefix {
 	ps := make([]netip.Prefix, 0, len(ss))
 	for _, s := range ss {

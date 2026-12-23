@@ -276,6 +276,34 @@ func TestRewriteExcluded(t *testing.T) {
 	}
 }
 
+func TestRewriteKeepsDedicatedIPs(t *testing.T) {
+	r := newTest(Options{StripV6: true})
+	for name, ip := range map[string]string{
+		"gitlab.com":                "172.65.251.78", // Spectrum, bare A record
+		"region1.v2.argotunnel.com": "198.41.192.7",
+		"route1.mx.cloudflare.net":  "162.159.205.11",
+		"ada.ns.cloudflare.com":     "108.162.192.54",
+		"time.cloudflare.com":       "162.159.200.1",
+		"turn.cloudflare.com":       "141.101.90.1",
+		"live.cloudflare.com":       "141.101.90.0",
+	} {
+		m := msg(t, name, dns.TypeA, dns.Fqdn(name)+" 600 IN A "+ip)
+		if r.Rewrite(m) || m.Answer[0].(*dns.A).A.String() != ip {
+			t.Errorf("%s: rewritten: %v", name, m.Answer)
+		}
+	}
+	m := msg(t, "gitlab.com", dns.TypeHTTPS, `gitlab.com. 600 IN HTTPS 1 . alpn="h2" ipv4hint="172.65.251.78"`)
+	if r.Rewrite(m) {
+		t.Errorf("Spectrum ipv4hint rewritten: %v", m.Answer)
+	}
+	// Neighbouring shared ranges are still rewritten.
+	for _, ip := range []string{"172.64.1.1", "172.66.0.218"} {
+		if !r.Rewrite(msg(t, "a.com", dns.TypeA, "a.com. 600 IN A "+ip)) {
+			t.Errorf("%s: not rewritten", ip)
+		}
+	}
+}
+
 func TestRewriteExcludedCNAMETarget(t *testing.T) {
 	r := newTest(Options{StripV6: true})
 	m := msg(t, "acme-v02.api.letsencrypt.org", dns.TypeA,

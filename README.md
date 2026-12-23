@@ -7,7 +7,7 @@ A fast local DNS resolver for macOS, written in Go. It replaces `dnscrypt-proxy`
 
 - **DNS-over-HTTPS** to a pool of upstreams (Quad9 and Cloudflare by default). Reaches them through bootstrap IPs, so it never needs plain DNS. Prefers the fastest upstream (EWMA latency) and fails over automatically.
 - **Cache** with LRU eviction, TTL clamping and negative caching (RFC 2308). Identical concurrent queries are coalesced into one upstream request.
-- **Cloudflare best-edge rewrite.** Any answer pointing into Cloudflare's network is rewritten to the Cloudflare edge IP that is currently fastest from this machine. It re-probes every 15 minutes and only switches when the new IP is at least 10% faster. This works around ISPs that drop packets to Cloudflare's default ranges.
+- **Cloudflare best-edge rewrite.** Any answer pointing into Cloudflare's network is rewritten to the Cloudflare edge IP that is currently fastest from this machine. It re-probes every 15 minutes and only switches when the new IP is at least 10% faster. This works around ISPs that drop packets to Cloudflare's default ranges. Services tied to their own IPs (Spectrum such as `gitlab.com` SSH, tunnels, Email Routing, NTP) are left untouched.
 - **Local rules**: cloaking and forwarding files in dnscrypt-proxy syntax, hot-reloaded when they change. `localhost` resolves locally; single-label names and private-use zones (`.lan`, `.local`, `.home.arpa`, private reverse zones) never leave the machine.
 
 ```
