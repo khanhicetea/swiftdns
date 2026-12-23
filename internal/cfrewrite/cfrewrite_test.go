@@ -276,6 +276,32 @@ func TestRewriteExcluded(t *testing.T) {
 	}
 }
 
+func TestRewriteExcludedCNAMETarget(t *testing.T) {
+	r := newTest(Options{StripV6: true})
+	m := msg(t, "acme-v02.api.letsencrypt.org", dns.TypeA,
+		"acme-v02.api.letsencrypt.org. 300 IN CNAME prod.api.letsencrypt.org.",
+		"prod.api.letsencrypt.org. 300 IN CNAME ca80a1adb12a4fbdac5ffcbc944e9a61.pacloudflare.com.",
+		"ca80a1adb12a4fbdac5ffcbc944e9a61.pacloudflare.com. 300 IN A 172.65.32.248",
+	)
+	if r.Rewrite(m) {
+		t.Fatalf("pacloudflare.com CNAME chain should not be rewritten: %v", m.Answer)
+	}
+	as := aRecords(m)
+	if len(as) != 1 || as[0].A.String() != "172.65.32.248" {
+		t.Fatalf("A record mutated: %v", m.Answer)
+	}
+
+	// Custom exclude also applies to CNAME targets.
+	rCustom := newTest(Options{Excludes: []string{"custom-edge.example.net"}})
+	mCustom := msg(t, "app.example.com", dns.TypeA,
+		"app.example.com. 300 IN CNAME tenant.custom-edge.example.net.",
+		"tenant.custom-edge.example.net. 300 IN A 104.21.1.1",
+	)
+	if rCustom.Rewrite(mCustom) {
+		t.Fatalf("custom excluded CNAME target should not be rewritten: %v", mCustom.Answer)
+	}
+}
+
 func TestRewriteTTLCap(t *testing.T) {
 	r := newTest(Options{TTLCap: 30})
 	m := msg(t, "a.com", dns.TypeA, "a.com. 600 IN A 104.21.1.1")

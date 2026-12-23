@@ -70,11 +70,13 @@ var (
 // DefaultTTLCap is used when Options.TTLCap is 0.
 const DefaultTTLCap uint32 = 300
 
-// Names that must keep their real Cloudflare IPs (WARP, 1.1.1.1 DoH, ...).
+// Names that must keep their real Cloudflare IPs (WARP, 1.1.1.1 DoH,
+// Cloudflare dedicated/Spectrum CNAMEs under pacloudflare.com, ...).
 // They are always excluded, in addition to Options.Excludes.
 var defaultExcludes = []string{
 	"cloudflareclient.com", "cloudflare-dns.com", "one.one.one.one",
 	"cloudflare-gateway.com", "cloudflareaccess.com",
+	"pacloudflare.com",
 }
 
 // Built-in CDN provider profiles.
@@ -290,6 +292,11 @@ func (r *Rewriter) excluded(qname string) bool {
 func (r *Rewriter) Rewrite(m *dns.Msg) bool {
 	if m == nil || len(m.Question) == 0 || r.excluded(m.Question[0].Name) {
 		return false
+	}
+	for _, rr := range m.Answer {
+		if c, ok := rr.(*dns.CNAME); ok && r.excluded(c.Target) {
+			return false
+		}
 	}
 	bestIP := net.IP(r.Best().AsSlice())
 	changed := false
