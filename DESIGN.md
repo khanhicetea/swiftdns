@@ -30,6 +30,10 @@ query ─► rules.Cloaking match? ──yes──► synthesized answer ──�
 The cache stores the **original** upstream answer. The Cloudflare rewrite is applied
 on every response at serve time, so a newly chosen best IP takes effect immediately.
 
+`swiftdns flush [domain]` talks to the daemon with a CHAOS TXT query for
+`[domain.]flush.swiftdns.`, accepted only over TCP from this machine. The daemon
+purges its cache, then the OS resolver cache.
+
 ## Packages and contracts
 
 Import path prefix: `github.com/khanhicetea/swiftdns/internal/...`.
@@ -82,6 +86,8 @@ func New(o Options) *Cache
 func (c *Cache) Get(req *dns.Msg) (*dns.Msg, bool) // deep copy, TTLs reduced by age, Id = req.Id
 func (c *Cache) Set(req, resp *dns.Msg)
 func (c *Cache) Len() int
+func (c *Cache) Purge() int                    // entries removed
+func (c *Cache) PurgeDomain(domain string) int // domain and its subdomains
 ```
 
 ### `internal/cfrewrite`

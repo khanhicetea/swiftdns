@@ -48,6 +48,20 @@ Releases are built by CI whenever a `v*` tag is pushed.
 Rule files live next to the config and reload automatically on every platform.
 Uninstall restores the previous DNS settings first, then removes the service.
 
+### Clear the cache
+
+```bash
+swiftdns flush               # everything
+swiftdns flush example.com   # example.com and its subdomains
+```
+
+Works on every platform and needs no `sudo`: it asks the running daemon, which
+also flushes the operating system's DNS cache (always in full). Only this
+machine can flush. On Windows the binary is not on `PATH`; run
+`& "$env:ProgramFiles\swiftdns\swiftdns.exe" flush`. Browsers keep their own short-lived DNS cache.
+
+### Signals
+
 On macOS and Linux, signals control the running daemon (Windows has none; stats are logged hourly everywhere):
 
 | Signal | Effect |

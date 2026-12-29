@@ -3,7 +3,9 @@
 package main
 
 import (
+	"errors"
 	"os"
+	"os/exec"
 	"runtime"
 	"syscall"
 )
@@ -43,6 +45,23 @@ func defaultConfigPath() string {
 	default:
 		return "/etc/swiftdns/swiftdns.json"
 	}
+}
+
+// flushOSCache empties the system resolver cache in front of swiftdns.
+func flushOSCache() error {
+	if runtime.GOOS == "darwin" {
+		if os.Geteuid() != 0 {
+			return errors.New("needs root: sudo killall -HUP mDNSResponder")
+		}
+		return errors.Join(
+			runQuiet("/usr/bin/dscacheutil", "-flushcache"),
+			runQuiet("/usr/bin/killall", "-HUP", "mDNSResponder"),
+		)
+	}
+	if _, err := exec.LookPath("resolvectl"); err != nil {
+		return errors.New("resolvectl not found")
+	}
+	return runQuiet("resolvectl", "flush-caches")
 }
 
 func start(o opts) error { return runConsole(o) }

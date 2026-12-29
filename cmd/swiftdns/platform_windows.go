@@ -31,6 +31,9 @@ func programData() string            { return cmp.Or(os.Getenv("ProgramData"), `
 func defaultConfigPath() string      { return filepath.Join(programData(), "swiftdns", "swiftdns.json") }
 func defaultServiceLogPath() string  { return filepath.Join(programData(), "swiftdns", "swiftdns.log") }
 
+// flushOSCache empties the Windows DNS client cache in front of swiftdns.
+func flushOSCache() error { return runQuiet("ipconfig", "/flushdns") }
+
 // start runs under the Service Control Manager when launched as a service,
 // otherwise as a normal console program (Ctrl+C to stop).
 func start(o opts) error {

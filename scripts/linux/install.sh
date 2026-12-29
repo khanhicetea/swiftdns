@@ -152,4 +152,5 @@ echo "==> Check ($MODE)"
 getent ahostsv4 example.com | head -1 || true
 getent ahostsv4 google.com | head -1 || true
 echo "Done. Logs: journalctl -u swiftdns -f | stats: sudo systemctl kill -s USR2 swiftdns"
+echo "Clear cache: swiftdns flush [domain]"
 echo "Reload rules: sudo systemctl reload swiftdns | re-probe CF: sudo systemctl kill -s USR1 swiftdns"

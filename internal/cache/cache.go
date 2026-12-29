@@ -204,12 +204,31 @@ func (c *Cache) Len() int {
 	return c.lru.Len()
 }
 
-// Purge removes every entry.
-func (c *Cache) Purge() {
+// Purge removes every entry and returns how many there were.
+func (c *Cache) Purge() int {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	n := c.lru.Len()
 	clear(c.items)
 	c.lru.Init()
+	return n
+}
+
+// PurgeDomain removes every entry for domain and its subdomains and returns
+// how many there were.
+func (c *Cache) PurgeDomain(domain string) int {
+	domain = strings.ToLower(dns.Fqdn(domain))
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	n := 0
+	for k, el := range c.items {
+		if k.name == domain || strings.HasSuffix(k.name, "."+domain) {
+			c.lru.Remove(el)
+			delete(c.items, k)
+			n++
+		}
+	}
+	return n
 }
 
 // ttlFor returns how long resp may be cached, or 0 if it must not be cached.

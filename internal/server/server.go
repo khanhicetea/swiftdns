@@ -49,6 +49,8 @@ type Options struct {
 	BlockUndelegated bool // NXDOMAIN for private-use TLDs and private reverse zones
 	LogQueries       bool
 	Logger           *slog.Logger
+	// FlushOS flushes the OS resolver cache after a flush command; optional.
+	FlushOS func() error
 	// NewPlain builds a classic-DNS resolver for forwarding rules.
 	// Default: upstream.NewPlain(addr, addr, Timeout).
 	NewPlain func(addr string) upstream.Resolver
@@ -123,6 +125,11 @@ func (s *Server) ServeDNS(w dns.ResponseWriter, req *dns.Msg) {
 		m := new(dns.Msg)
 		m.SetRcode(req, rcode)
 		_ = w.WriteMsg(m)
+		return
+	}
+
+	if domain, ok := flushDomain(req.Question[0]); ok {
+		s.serveFlush(w, req, domain)
 		return
 	}
 

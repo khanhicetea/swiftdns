@@ -70,4 +70,4 @@ if [[ -z "$ok" ]]; then
 fi
 echo "example.com -> $(dig @127.0.0.1 +short example.com A | tr '\n' ' ')"
 echo "google.com  -> $(dig @127.0.0.1 +short google.com A | head -2 | tr '\n' ' ')"
-echo "Done. Log: $LOG | stats: sudo killall -USR2 swiftdns | re-probe CF: sudo killall -USR1 swiftdns"
+echo "Done. Log: $LOG | clear cache: swiftdns flush [domain] | stats: sudo killall -USR2 swiftdns | re-probe CF: sudo killall -USR1 swiftdns"

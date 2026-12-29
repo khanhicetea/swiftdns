@@ -34,11 +34,32 @@ func main() {
 	check := flag.Bool("check", false, "validate the config and rule files, then exit")
 	probeOnly := flag.Bool("probe-only", false, "run one Cloudflare edge-IP probe, print the ranking and exit")
 	showVersion := flag.Bool("version", false, "print version and exit")
+	flag.Usage = func() {
+		fmt.Fprint(flag.CommandLine.Output(), `Usage:
+  swiftdns [flags]                  run the resolver
+  swiftdns [flags] flush [domain]   clear the running resolver's cache, or only domain and its subdomains
+
+Flags:
+`)
+		flag.PrintDefaults()
+	}
 	flag.Parse()
 
 	if *showVersion {
 		fmt.Println("swiftdns", version)
 		return
+	}
+	switch args := flag.Args(); {
+	case len(args) == 0:
+	case args[0] == "flush" && len(args) <= 2:
+		if err := flush(*cfgPath, flag.Arg(1)); err != nil {
+			fmt.Fprintln(os.Stderr, "swiftdns:", err)
+			os.Exit(1)
+		}
+		return
+	default:
+		flag.Usage()
+		os.Exit(2)
 	}
 	o := opts{cfgPath: *cfgPath, check: *check, probeOnly: *probeOnly, logPath: *logPath}
 	if err := start(o); err != nil {
@@ -181,6 +202,7 @@ func run(ctx context.Context, o opts) error {
 		BlockUndelegated: cfg.BlockUndelegated,
 		LogQueries:       cfg.LogQueries,
 		Logger:           log,
+		FlushOS:          flushOSCache,
 	})
 
 	reloadRules := func() error {
