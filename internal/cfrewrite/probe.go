@@ -318,13 +318,23 @@ func (r *Rewriter) Probe(ctx context.Context) []ProbeResult {
 }
 
 // Run probes immediately, then again every Interval (if > 0) and whenever
-// kick receives. kick may be nil. Run returns when ctx is done.
+// kick receives. After a probe that could not reach the best IP (e.g. offline)
+// it retries sooner: after retryMin, then doubling up to Interval. kick may be
+// nil. Run returns when ctx is done.
 func (r *Rewriter) Run(ctx context.Context, kick <-chan struct{}) {
+	retry := r.retryMin
 	for {
-		r.Probe(ctx)
+		results := r.Probe(ctx)
 		var tick <-chan time.Time
 		if r.interval > 0 {
-			tick = time.After(r.interval)
+			wait := r.interval
+			if r.unreachable(results) {
+				wait = min(retry, r.interval)
+				retry = min(2*retry, r.interval)
+			} else {
+				retry = r.retryMin
+			}
+			tick = time.After(wait)
 		}
 		select {
 		case <-ctx.Done():
@@ -334,4 +344,10 @@ func (r *Rewriter) Run(ctx context.Context, kick <-chan struct{}) {
 			r.log.Info("cfrewrite: probe triggered by kick", "provider", r.name)
 		}
 	}
+}
+
+// unreachable reports whether most handshakes to the best IP failed.
+func (r *Rewriter) unreachable(results []ProbeResult) bool {
+	best := r.Best()
+	return slices.ContainsFunc(results, func(p ProbeResult) bool { return p.Addr == best && 2*p.Fails > p.N })
 }

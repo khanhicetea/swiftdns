@@ -677,6 +677,56 @@ func TestRunInterval(t *testing.T) {
 	<-done
 }
 
+// A probe that cannot reach the best IP is retried long before Interval.
+func TestRunRetriesSoonerWhenUnreachable(t *testing.T) {
+	for _, c := range []struct {
+		name string
+		lat  map[netip.Addr]time.Duration
+		want bool
+	}{
+		{"unreachable", nil, true},
+		{"healthy", map[netip.Addr]time.Duration{ipA: time.Millisecond}, false},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			probes := make(chan struct{}, 100)
+			f := &fakeNet{lat: c.lat}
+			r := newTest(Options{
+				Initial:  ipA,
+				Interval: time.Hour,
+				Dial:     f.dial,
+				Candidates: func(cur netip.Addr) []netip.Addr {
+					select {
+					case probes <- struct{}{}:
+					default:
+					}
+					return []netip.Addr{cur}
+				},
+			})
+			r.retryMin = time.Millisecond
+			ctx, cancel := context.WithCancel(t.Context())
+			done := make(chan struct{})
+			go func() { r.Run(ctx, nil); close(done) }()
+			defer func() { cancel(); <-done }()
+
+			<-probes
+			wait := 100 * time.Millisecond
+			if c.want {
+				wait = 5 * time.Second
+			}
+			select {
+			case <-probes:
+				if !c.want {
+					t.Error("probed again before Interval")
+				}
+			case <-time.After(wait):
+				if c.want {
+					t.Error("no early retry")
+				}
+			}
+		})
+	}
+}
+
 func TestProbeHTTP(t *testing.T) {
 	var status atomic.Int32
 	status.Store(http.StatusOK)

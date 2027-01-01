@@ -193,6 +193,7 @@ type Rewriter struct {
 	candidates   func(netip.Addr) []netip.Addr
 	customCands  bool
 	gap          time.Duration // pause between handshakes to the same address
+	retryMin     time.Duration // first delay after a probe that could not reach the best IP
 
 	probeMu sync.Mutex // serialises Probe
 
@@ -239,6 +240,7 @@ func New(o Options) *Rewriter {
 		candidates:   o.Candidates,
 		customCands:  o.Candidates != nil,
 		gap:          50 * time.Millisecond,
+		retryMin:     time.Minute,
 	}
 	if len(r.hosts) == 0 {
 		r.hosts = slices.Clone(p.DefaultHosts)
