@@ -38,6 +38,7 @@ func main() {
 		fmt.Fprint(flag.CommandLine.Output(), `Usage:
   swiftdns [flags]                  run the resolver
   swiftdns [flags] flush [domain]   clear the running resolver's cache, or only domain and its subdomains
+  swiftdns [flags] stats            show the running resolver's stats
 
 Flags:
 `)
@@ -53,6 +54,12 @@ Flags:
 	case len(args) == 0:
 	case args[0] == "flush" && len(args) <= 2:
 		if err := flush(*cfgPath, flag.Arg(1)); err != nil {
+			fmt.Fprintln(os.Stderr, "swiftdns:", err)
+			os.Exit(1)
+		}
+		return
+	case args[0] == "stats" && len(args) == 1:
+		if err := printStats(*cfgPath); err != nil {
 			fmt.Fprintln(os.Stderr, "swiftdns:", err)
 			os.Exit(1)
 		}
@@ -189,20 +196,29 @@ func run(ctx context.Context, o opts) error {
 	}
 
 	c := cfg.Cache
-	srv := server.New(server.Options{
-		Upstream: pool,
-		Cache: cache.New(cache.Options{
-			Size: c.Size, MinTTL: c.MinTTL.D(), MaxTTL: c.MaxTTL.D(),
-			NegMinTTL: c.NegMinTTL.D(), NegMaxTTL: c.NegMaxTTL.D(),
-		}),
-		Rewriters:        rws,
-		Timeout:          cfg.Timeout.D(),
-		CloakTTL:         cfg.CloakTTL,
-		BlockUnqualified: cfg.BlockUnqualified,
-		BlockUndelegated: cfg.BlockUndelegated,
-		LogQueries:       cfg.LogQueries,
-		Logger:           log,
-		FlushOS:          flushOSCache,
+	dnsCache := cache.New(cache.Options{
+		Size: c.Size, MinTTL: c.MinTTL.D(), MaxTTL: c.MaxTTL.D(),
+		NegMinTTL: c.NegMinTTL.D(), NegMaxTTL: c.NegMaxTTL.D(),
+		StaleFor: max(c.ServeStale.D(), c.ServeStaleOnError.D()),
+	})
+	started := time.Now()
+	var srv *server.Server
+	srv = server.New(server.Options{
+		Upstream:          pool,
+		Cache:             dnsCache,
+		ServeStale:        c.ServeStale.D(),
+		ServeStaleOnError: c.ServeStaleOnError.D(),
+		Rewriters:         rws,
+		Timeout:           cfg.Timeout.D(),
+		CloakTTL:          cfg.CloakTTL,
+		BlockUnqualified:  cfg.BlockUnqualified,
+		BlockUndelegated:  cfg.BlockUndelegated,
+		LogQueries:        cfg.LogQueries,
+		Logger:            log,
+		FlushOS:           flushOSCache,
+		StatsText: func() []string {
+			return statsText(time.Since(started), srv.Stats(), dnsCache.Len(), pool.Stats(), rws)
+		},
 	})
 
 	reloadRules := func() error {
@@ -282,7 +298,7 @@ func run(ctx context.Context, o opts) error {
 
 	logStats := func() {
 		st := srv.Stats()
-		log.Info("stats", "queries", st.Queries, "cache_hits", st.CacheHits, "upstream", st.Upstream,
+		log.Info("stats", "queries", st.Queries, "cache_hits", st.CacheHits, "stale", st.Stale, "upstream", st.Upstream,
 			"errors", st.Errors, "cdn_rewritten", st.Rewritten, "local", st.Local)
 		for _, rw := range rws {
 			log.Info(rw.Name(), "best", rw.Best())

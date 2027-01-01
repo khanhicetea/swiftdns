@@ -41,6 +41,10 @@ type Cache struct {
 	MaxTTL    Duration `json:"max_ttl"`
 	NegMinTTL Duration `json:"neg_min_ttl"`
 	NegMaxTTL Duration `json:"neg_max_ttl"`
+	// Expired answers: served at once (and refreshed in the background) for
+	// ServeStale, and when every upstream fails for ServeStaleOnError. 0 = off.
+	ServeStale        Duration `json:"serve_stale"`
+	ServeStaleOnError Duration `json:"serve_stale_on_error"`
 }
 
 type Cloudflare struct {
@@ -87,6 +91,9 @@ func Default() Config {
 			MaxTTL:    Duration(24 * time.Hour),
 			NegMinTTL: Duration(time.Minute),
 			NegMaxTTL: Duration(10 * time.Minute),
+
+			ServeStale:        Duration(time.Hour),
+			ServeStaleOnError: Duration(24 * time.Hour),
 		},
 		CloakTTL:         600,
 		BlockUnqualified: true,
@@ -165,6 +172,9 @@ func (c Config) Validate() error {
 	}
 	if c.Timeout <= 0 {
 		errs = append(errs, errors.New("timeout must be > 0"))
+	}
+	if c.Cache.ServeStale < 0 || c.Cache.ServeStaleOnError < 0 {
+		errs = append(errs, errors.New("cache.serve_stale and cache.serve_stale_on_error must be >= 0"))
 	}
 	validateCDN := func(name string, cdn Cloudflare) {
 		if !cdn.Enabled {

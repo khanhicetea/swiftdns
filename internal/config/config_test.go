@@ -58,6 +58,9 @@ func TestPartialOverrideKeepsOtherDefaults(t *testing.T) {
 	if cfg.Cache.Size != 100 || cfg.Cache.MaxTTL.D() != 24*time.Hour || cfg.Cache.NegMinTTL.D() != time.Minute {
 		t.Errorf("cache = %+v", cfg.Cache)
 	}
+	if cfg.Cache.ServeStale.D() != time.Hour || cfg.Cache.ServeStaleOnError.D() != 24*time.Hour {
+		t.Errorf("stale defaults = %+v", cfg.Cache)
+	}
 	if cfg.Cloudflare.TTLCap != 60 || !cfg.Cloudflare.Enabled || cfg.Cloudflare.Initial != "104.18.32.47" {
 		t.Errorf("cloudflare = %+v", cfg.Cloudflare)
 	}

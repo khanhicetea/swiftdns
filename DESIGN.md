@@ -30,7 +30,14 @@ query ─► rules.Cloaking match? ──yes──► synthesized answer ──�
 The cache stores the **original** upstream answer. The Cloudflare rewrite is applied
 on every response at serve time, so a newly chosen best IP takes effect immediately.
 
-`swiftdns flush [domain]` talks to the daemon with a CHAOS TXT query for
+Expired entries stay in the cache for `max(serve_stale, serve_stale_on_error)`
+(RFC 8767). A positive A/AAAA/HTTPS answer within `serve_stale` is returned at
+once and refreshed in the background (one refresh per question at a time).
+Anything else goes upstream first and falls back to the expired answer, within
+`serve_stale_on_error`, when the upstreams fail or take longer than 1.8 s.
+
+`swiftdns stats` sends a CHAOS TXT query for `stats.swiftdns.`; the daemon
+answers with one TXT record per output line. `swiftdns flush [domain]` talks to the daemon with a CHAOS TXT query for
 `[domain.]flush.swiftdns.`, accepted only over TCP from this machine. The daemon
 purges its cache, then the OS resolver cache.
 
@@ -80,10 +87,12 @@ type Options struct {
     Size               int           // max entries, LRU eviction
     MinTTL, MaxTTL     time.Duration // clamp for positive answers
     NegMinTTL, NegMaxTTL time.Duration // clamp for NXDOMAIN / NODATA
+    StaleFor           time.Duration // how long expired entries stay available to Lookup
     Now                func() time.Time // nil = time.Now (tests inject a clock)
 }
 func New(o Options) *Cache
 func (c *Cache) Get(req *dns.Msg) (*dns.Msg, bool) // deep copy, TTLs reduced by age, Id = req.Id
+func (c *Cache) Lookup(req *dns.Msg) (m *dns.Msg, expired time.Duration, ok bool) // also expired entries; expired < 0 = fresh
 func (c *Cache) Set(req, resp *dns.Msg)
 func (c *Cache) Len() int
 func (c *Cache) Purge() int                    // entries removed
@@ -107,7 +116,7 @@ func New(o Options) *Rewriter
 func (r *Rewriter) Rewrite(m *dns.Msg) bool // mutates m (caller passes a private copy); uses m.Question[0] for excludes
 func (r *Rewriter) Best() netip.Addr
 func (r *Rewriter) Probe(ctx context.Context) []ProbeResult
-func (r *Rewriter) Run(ctx context.Context, kick <-chan struct{}) // probe now, then every Interval or on kick
+func (r *Rewriter) Run(ctx context.Context, kick <-chan struct{}) // probe now, then every Interval or on kick; sooner (1m, doubling) while the best IP is unreachable
 func IsCloudflare(ip net.IP) bool
 
 type ProbeResult struct {

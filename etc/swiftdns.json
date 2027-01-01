@@ -5,7 +5,8 @@
     {"name": "cloudflare", "url": "https://cloudflare-dns.com/dns-query", "bootstrap": ["1.1.1.1", "1.0.0.1"]}
   ],
   "timeout": "5s",
-  "cache": {"size": 8192, "min_ttl": "1m", "max_ttl": "24h", "neg_min_ttl": "1m", "neg_max_ttl": "10m"},
+  "cache": {"size": 8192, "min_ttl": "1m", "max_ttl": "24h", "neg_min_ttl": "1m", "neg_max_ttl": "10m",
+    "serve_stale": "1h", "serve_stale_on_error": "24h"},
   "cloaking_file": "cloaking-rules.txt",
   "forwarding_file": "forwarding-rules.txt",
   "cloak_ttl": 600,

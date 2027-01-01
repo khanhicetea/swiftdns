@@ -28,6 +28,7 @@ type Source string
 
 const (
 	SrcCache       Source = "cache"
+	SrcStale       Source = "stale" // expired cache entry (RFC 8767)
 	SrcUpstream    Source = "upstream"
 	SrcCloak       Source = "cloak"
 	SrcCloakCNAME  Source = "cloak-cname"
@@ -38,19 +39,29 @@ const (
 	SrcUndelegated Source = "undelegated"
 )
 
+// staleWait is how long a client waits for the upstreams before it gets an
+// expired answer instead (the "client response timer" of RFC 8767 section 5).
+const staleWait = 1800 * time.Millisecond
+
 type Options struct {
-	Upstream         upstream.Resolver     // required: DoH pool
-	Cache            *cache.Cache          // optional
-	Rewriter         *cfrewrite.Rewriter   // optional: single CDN best-IP rewrite (deprecated in favour of Rewriters)
-	Rewriters        []*cfrewrite.Rewriter // optional: CDN best-IP rewrites applied in order
-	Timeout          time.Duration         // per query; default 5s
-	CloakTTL         uint32
-	BlockUnqualified bool // NXDOMAIN for single-label A/AAAA queries
-	BlockUndelegated bool // NXDOMAIN for private-use TLDs and private reverse zones
-	LogQueries       bool
-	Logger           *slog.Logger
+	Upstream upstream.Resolver // required: DoH pool
+	Cache    *cache.Cache      // optional
+	// Expired entries answer address queries at once for ServeStale after they
+	// expire (and are refreshed in the background), and any query for
+	// ServeStaleOnError when the upstreams fail. Needs cache.Options.StaleFor.
+	ServeStale, ServeStaleOnError time.Duration
+	Rewriter                      *cfrewrite.Rewriter   // optional: single CDN best-IP rewrite (deprecated in favour of Rewriters)
+	Rewriters                     []*cfrewrite.Rewriter // optional: CDN best-IP rewrites applied in order
+	Timeout                       time.Duration         // per query; default 5s
+	CloakTTL                      uint32
+	BlockUnqualified              bool // NXDOMAIN for single-label A/AAAA queries
+	BlockUndelegated              bool // NXDOMAIN for private-use TLDs and private reverse zones
+	LogQueries                    bool
+	Logger                        *slog.Logger
 	// FlushOS flushes the OS resolver cache after a flush command; optional.
 	FlushOS func() error
+	// StatsText returns the lines `swiftdns stats` prints; optional.
+	StatsText func() []string
 	// NewPlain builds a classic-DNS resolver for forwarding rules.
 	// Default: upstream.NewPlain(addr, addr, Timeout).
 	NewPlain func(addr string) upstream.Resolver
@@ -64,8 +75,9 @@ type Server struct {
 	fwd       atomic.Pointer[rules.Forwarding]
 	plains    sync.Map // addr -> upstream.Resolver
 	flight    group
+	refreshes sync.Map // flight key -> struct{}: background refreshes in progress
 
-	queries, cacheHits, upstreamQ, errs, rewritten, local atomic.Uint64
+	queries, cacheHits, stale, upstreamQ, errs, rewritten, local atomic.Uint64
 }
 
 func New(o Options) *Server {
@@ -93,12 +105,12 @@ func (s *Server) SetCloaking(c *rules.Cloaking)     { s.cloak.Store(c) }
 func (s *Server) SetForwarding(f *rules.Forwarding) { s.fwd.Store(f) }
 
 type Stats struct {
-	Queries, CacheHits, Upstream, Errors, Rewritten, Local uint64
+	Queries, CacheHits, Stale, Upstream, Errors, Rewritten, Local uint64
 }
 
 func (s *Server) Stats() Stats {
 	return Stats{
-		Queries: s.queries.Load(), CacheHits: s.cacheHits.Load(), Upstream: s.upstreamQ.Load(),
+		Queries: s.queries.Load(), CacheHits: s.cacheHits.Load(), Stale: s.stale.Load(), Upstream: s.upstreamQ.Load(),
 		Errors: s.errs.Load(), Rewritten: s.rewritten.Load(), Local: s.local.Load(),
 	}
 }
@@ -130,6 +142,10 @@ func (s *Server) ServeDNS(w dns.ResponseWriter, req *dns.Msg) {
 
 	if domain, ok := flushDomain(req.Question[0]); ok {
 		s.serveFlush(w, req, domain)
+		return
+	}
+	if isStatsQuery(req.Question[0]) {
+		s.serveStats(w, req)
 		return
 	}
 
@@ -218,13 +234,40 @@ func (s *Server) resolve(ctx context.Context, req *dns.Msg, depth int) (*dns.Msg
 		return reply(req, dns.RcodeNameError), SrcUndelegated
 	}
 
+	var stale *dns.Msg // expired answer to fall back on
 	if s.o.Cache != nil {
-		if m, ok := s.o.Cache.Get(req); ok {
+		m, expired, ok := s.o.Cache.Lookup(req)
+		switch {
+		case ok && expired < 0:
 			s.cacheHits.Add(1)
 			return m, SrcCache
+		case ok && expired < s.o.ServeStale && isAddressAnswer(m):
+			s.stale.Add(1)
+			s.refresh(req, name)
+			return m, SrcStale
+		case ok && expired < s.o.ServeStaleOnError:
+			stale = m
 		}
 	}
 
+	var m *dns.Msg
+	var err error
+	if stale == nil {
+		m, err = s.fetch(ctx, req, name)
+	} else if m, err = s.fetchWithin(req, name, staleWait); err != nil {
+		s.stale.Add(1)
+		return stale, SrcStale
+	}
+	if err != nil {
+		return reply(req, dns.RcodeServerFailure), SrcError
+	}
+	m.Question = []dns.Question{q}
+	return m, SrcUpstream
+}
+
+// fetch asks the upstreams and caches the answer. Identical concurrent calls
+// share one exchange. Failures are logged and counted here.
+func (s *Server) fetch(ctx context.Context, req *dns.Msg, name string) (*dns.Msg, error) {
 	m, err := s.flight.do(flightKey(req, name), func() (*dns.Msg, error) {
 		s.upstreamQ.Add(1)
 		up := req.Copy()
@@ -236,12 +279,64 @@ func (s *Server) resolve(ctx context.Context, req *dns.Msg, depth int) (*dns.Msg
 		return r, err
 	})
 	if err != nil {
+		q := req.Question[0]
 		s.errs.Add(1)
 		s.log.Warn("upstream failed", "name", q.Name, "type", dns.TypeToString[q.Qtype], "err", err)
-		return reply(req, dns.RcodeServerFailure), SrcError
 	}
-	m.Question = []dns.Question{q}
-	return m, SrcUpstream
+	return m, err
+}
+
+// fetchWithin is fetch for a caller that stops waiting after d. The exchange
+// itself goes on in the background, so a late answer still reaches the cache.
+func (s *Server) fetchWithin(req *dns.Msg, name string, d time.Duration) (*dns.Msg, error) {
+	type result struct {
+		m   *dns.Msg
+		err error
+	}
+	done := make(chan result, 1) // buffered: fetch never blocks when we left
+	req = req.Copy()
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), s.o.Timeout)
+		defer cancel()
+		m, err := s.fetch(ctx, req, name)
+		done <- result{m, err}
+	}()
+	select {
+	case r := <-done:
+		return r.m, r.err
+	case <-time.After(d):
+		return nil, context.DeadlineExceeded
+	}
+}
+
+// refresh renews the cache entry for req in the background, unless a refresh
+// of it is already running.
+func (s *Server) refresh(req *dns.Msg, name string) {
+	key := flightKey(req, name)
+	if _, running := s.refreshes.LoadOrStore(key, struct{}{}); running {
+		return
+	}
+	req = req.Copy()
+	go func() {
+		defer s.refreshes.Delete(key)
+		ctx, cancel := context.WithTimeout(context.Background(), s.o.Timeout)
+		defer cancel()
+		_, _ = s.fetch(ctx, req, name)
+	}()
+}
+
+// isAddressAnswer reports whether m is a positive answer to an address lookup.
+// Only those are served stale without asking upstream first: an old NXDOMAIN
+// would hide a new name, and TXT, MX etc. are mostly queried to see changes.
+func isAddressAnswer(m *dns.Msg) bool {
+	if m.Rcode != dns.RcodeSuccess || len(m.Answer) == 0 {
+		return false
+	}
+	switch m.Question[0].Qtype {
+	case dns.TypeA, dns.TypeAAAA, dns.TypeHTTPS:
+		return true
+	}
+	return false
 }
 
 // cloakCNAME answers "name → target" cloaks: a synthetic CNAME plus the

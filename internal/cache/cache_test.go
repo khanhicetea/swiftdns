@@ -191,6 +191,48 @@ func TestExpiry(t *testing.T) {
 	}
 }
 
+func TestLookupStale(t *testing.T) {
+	clk := newClock()
+	c := New(Options{Size: 10, StaleFor: time.Hour, Now: clk.Now})
+	q := query("example.com.", dns.TypeA)
+	c.Set(q, answer(t, q, "example.com. 300 IN A 192.0.2.1"))
+
+	clk.Advance(299 * time.Second)
+	if _, expired, ok := c.Lookup(q); !ok || expired != -time.Second {
+		t.Fatalf("fresh: expired = %v, ok = %v", expired, ok)
+	}
+	clk.Advance(time.Second) // exactly at expiry
+	mustMiss(t, c, q)
+	m, expired, ok := c.Lookup(q)
+	if !ok || expired != 0 || !slices.Equal(ttls(m), []uint32{StaleTTL}) {
+		t.Fatalf("stale: expired = %v, ok = %v, msg = %v", expired, ok, m)
+	}
+	clk.Advance(time.Hour)
+	if _, _, ok := c.Lookup(q); ok || c.Len() != 0 {
+		t.Fatalf("entry still there after StaleFor (ok = %v, len = %d)", ok, c.Len())
+	}
+}
+
+// An answer that must not be cached still replaces an older cached one.
+func TestUncacheableAnswerDropsStale(t *testing.T) {
+	clk := newClock()
+	c := New(Options{Size: 10, StaleFor: time.Hour, Now: clk.Now})
+	q := query("example.com.", dns.TypeA)
+	c.Set(q, answer(t, q, "example.com. 300 IN A 192.0.2.1"))
+	clk.Advance(301 * time.Second)
+
+	fail := answer(t, q)
+	fail.Rcode = dns.RcodeServerFailure
+	c.Set(q, fail)
+	if _, _, ok := c.Lookup(q); !ok {
+		t.Fatal("SERVFAIL removed the stale entry")
+	}
+	c.Set(q, answer(t, q, "example.com. 0 IN A 192.0.2.2"))
+	if _, _, ok := c.Lookup(q); ok {
+		t.Fatal("old answer is still served after a TTL 0 answer")
+	}
+}
+
 func TestClampPositive(t *testing.T) {
 	clk := newClock()
 	c := newCache(clk)

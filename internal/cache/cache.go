@@ -4,7 +4,9 @@
 // (lowercased name, type, class) plus the request's DNSSEC OK and CD bits.
 // Entries live for the minimum answer TTL (positive answers) or the RFC 2308
 // negative TTL (NXDOMAIN / NODATA), clamped by Options. Get returns a private
-// deep copy whose TTLs are reduced by the entry's age.
+// deep copy whose TTLs are reduced by the entry's age. With Options.StaleFor,
+// expired entries are kept for a while longer and Lookup still returns them,
+// so the server can answer from them while it refreshes (RFC 8767).
 package cache
 
 import (
@@ -20,11 +22,16 @@ import (
 // DefaultSize is used when Options.Size is zero or negative.
 const DefaultSize = 4096
 
+// StaleTTL is the TTL in seconds of every record in a stale answer (the value
+// RFC 8767 section 4 recommends).
+const StaleTTL = 30
+
 // Options configures a Cache.
 type Options struct {
 	Size                 int              // max entries, LRU eviction
 	MinTTL, MaxTTL       time.Duration    // clamp for positive answers (MaxTTL 0 = no cap)
 	NegMinTTL, NegMaxTTL time.Duration    // clamp for NXDOMAIN / NODATA (NegMaxTTL 0 = no cap)
+	StaleFor             time.Duration    // how long expired entries stay available to Lookup (0 = not at all)
 	Now                  func() time.Time // nil = time.Now (tests inject a clock)
 }
 
@@ -95,15 +102,25 @@ func makeKey(req *dns.Msg) (key, bool) {
 	return k, true
 }
 
-// Get returns a cached response for req. The returned message is a private
-// deep copy: Id and Question come from req, every TTL (except OPT) is reduced
-// by the entry's age (never below 1), and an OPT mirroring req's EDNS0 is
-// attached when req carried one. Expired entries are removed and reported as
-// a miss.
+// Get returns a cached response for req that has not expired; see Lookup.
 func (c *Cache) Get(req *dns.Msg) (*dns.Msg, bool) {
+	m, expired, ok := c.Lookup(req)
+	if !ok || expired >= 0 {
+		return nil, false
+	}
+	return m, true
+}
+
+// Lookup returns a cached response for req and how long ago it expired
+// (negative while it is fresh). The returned message is a private deep copy:
+// Id and Question come from req, and an OPT mirroring req's EDNS0 is attached
+// when req carried one. Every TTL (except OPT) is reduced by the entry's age
+// (never below 1), or set to StaleTTL when the entry has expired. Entries that
+// expired StaleFor ago or earlier are removed and reported as a miss.
+func (c *Cache) Lookup(req *dns.Msg) (m *dns.Msg, expired time.Duration, ok bool) {
 	k, ok := makeKey(req)
 	if !ok {
-		return nil, false
+		return nil, 0, false
 	}
 	now := c.now()
 
@@ -111,14 +128,15 @@ func (c *Cache) Get(req *dns.Msg) (*dns.Msg, bool) {
 	el, ok := c.items[k]
 	if !ok {
 		c.mu.Unlock()
-		return nil, false
+		return nil, 0, false
 	}
 	e := el.Value.(*entry)
-	if !now.Before(e.expires) {
+	expired = now.Sub(e.expires)
+	if expired >= max(c.opts.StaleFor, 0) {
 		c.lru.Remove(el)
 		delete(c.items, k)
 		c.mu.Unlock()
-		return nil, false
+		return nil, 0, false
 	}
 	c.lru.MoveToFront(el)
 	msg, stored := e.msg, e.stored
@@ -136,9 +154,12 @@ func (c *Cache) Get(req *dns.Msg) (*dns.Msg, bool) {
 			if h.Rrtype == dns.TypeOPT {
 				continue
 			}
-			if h.Ttl > elapsed {
+			switch {
+			case expired >= 0:
+				h.Ttl = StaleTTL
+			case h.Ttl > elapsed:
 				h.Ttl -= elapsed
-			} else {
+			default:
 				h.Ttl = 1
 			}
 		}
@@ -152,7 +173,7 @@ func (c *Cache) Get(req *dns.Msg) (*dns.Msg, bool) {
 		}
 		resp.Extra = append(resp.Extra, opt)
 	}
-	return resp, true
+	return resp, expired, true
 }
 
 // Set caches resp as the answer to req if it is cacheable. The cache keeps its
@@ -164,6 +185,9 @@ func (c *Cache) Set(req, resp *dns.Msg) {
 	}
 	ttl := c.ttlFor(resp)
 	if ttl <= 0 {
+		if resp.Rcode == dns.RcodeSuccess || resp.Rcode == dns.RcodeNameError {
+			c.remove(k) // a newer answer exists, so the old one must not be served stale
+		}
 		return
 	}
 
@@ -194,6 +218,15 @@ func (c *Cache) Set(req, resp *dns.Msg) {
 		oldest := c.lru.Back()
 		c.lru.Remove(oldest)
 		delete(c.items, oldest.Value.(*entry).key)
+	}
+}
+
+func (c *Cache) remove(k key) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if el, ok := c.items[k]; ok {
+		c.lru.Remove(el)
+		delete(c.items, k)
 	}
 }
 

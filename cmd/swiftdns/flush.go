@@ -18,20 +18,13 @@ import (
 // flush asks the running daemon to drop its cache, or only domain and its
 // subdomains when domain is not empty.
 func flush(cfgPath, domain string) error {
-	cfg, err := config.Load(cfgPath)
-	if err != nil {
-		return err
-	}
 	req := server.FlushQuery(domain)
 	if _, ok := dns.IsDomainName(req.Question[0].Name); !ok {
 		return fmt.Errorf("%q is not a valid domain name", domain)
 	}
-	// Every listen address serves the same cache, so the first one is enough.
-	addr := dialAddr(cfg.Listen[0])
-	c := &dns.Client{Net: "tcp", Timeout: 10 * time.Second}
-	resp, _, err := c.Exchange(req, addr)
+	resp, addr, err := control(cfgPath, req)
 	if err != nil {
-		return fmt.Errorf("cannot reach swiftdns on %s, is it running? %w", addr, err)
+		return err
 	}
 	res, ok := server.ParseFlushReply(resp)
 	if !ok {
@@ -53,6 +46,22 @@ func flush(cfgPath, domain string) error {
 	}
 	fmt.Println("system DNS cache: flushed")
 	return nil
+}
+
+// control sends a control query to the running daemon and returns its reply and
+// the address it was sent to.
+func control(cfgPath string, req *dns.Msg) (resp *dns.Msg, addr string, err error) {
+	cfg, err := config.Load(cfgPath)
+	if err != nil {
+		return nil, "", err
+	}
+	// Every listen address is the same daemon, so the first one is enough.
+	addr = dialAddr(cfg.Listen[0])
+	c := &dns.Client{Net: "tcp", Timeout: 10 * time.Second}
+	if resp, _, err = c.Exchange(req, addr); err != nil {
+		return nil, addr, fmt.Errorf("cannot reach swiftdns on %s, is it running? %w", addr, err)
+	}
+	return resp, addr, nil
 }
 
 // dialAddr turns a listen address into one to connect to (0.0.0.0 → 127.0.0.1).
