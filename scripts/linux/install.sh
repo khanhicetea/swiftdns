@@ -53,7 +53,7 @@ for f in swiftdns.json cloaking-rules.txt forwarding-rules.txt; do
   [[ -e "$ETC/$f" ]] || install -m 644 "etc/$f" "$ETC/$f"
 done
 # The service runs as an unprivileged dynamic user that can only write $STATE.
-sed -i 's#"state_file": "cf-best-ip"#"state_file": "/var/lib/swiftdns/cf-best-ip"#' "$ETC/swiftdns.json"
+sed -i -E 's#"state_file": "((cf|cloudfront|bunny)-best-ip)"#"state_file": "/var/lib/swiftdns/\1"#' "$ETC/swiftdns.json"
 "$BIN" -config "$ETC/swiftdns.json" -check
 
 echo "==> Writing $UNIT"
